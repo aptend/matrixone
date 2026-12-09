@@ -91,6 +91,12 @@ func resolveDivPrecisionIncrement(ctx CompilerContext) int32 {
 // expressions with the same statement setting as ordinary SELECT expressions.
 func ddlExpressionContext(ctx CompilerContext, base context.Context) context.Context {
 	bound := function.WithDivPrecisionIncrement(base, resolveDivPrecisionIncrement(ctx))
+	if legacy, explicit := function.PersistedRadixBinding(ctx.GetContext()); explicit {
+		bound = function.WithPersistedRadixBinding(bound, legacy)
+	}
+	if archive, ok := ctx.GetContext().Value(tableDumpRadixReplayKey{}).(bool); ok {
+		bound = context.WithValue(bound, tableDumpRadixReplayKey{}, archive)
+	}
 	if ctx.GetContext().Value(legacyTableExpressionReplayKey{}) != nil {
 		bound = WithLegacyTableExpressionReplay(bound)
 	}
@@ -13784,6 +13790,7 @@ func (builder *QueryBuilder) bindView(
 	}()
 	previousWarningContext := builder.compCtx.GetContext()
 	storedViewContext := function.WithPersistedPowerBinding(previousWarningContext, !viewData.PowerNullOnNonFinite)
+	storedViewContext = function.WithPersistedRadixBinding(storedViewContext, !viewData.RadixMagnitude)
 	builder.compCtx.SetContext(WithJSONMergeWarningOrigin(
 		defines.WithPersistentViewBinding(storedViewContext), JSONMergeWarningStoredView))
 	defer builder.compCtx.SetContext(previousWarningContext)

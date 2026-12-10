@@ -17,6 +17,7 @@ package compile
 import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
 // Use the same force-one-CN decision before and during probe compilation:
@@ -64,6 +65,35 @@ func (c *Compile) joinNeedsLocalWindow(node *plan.Node, probe, build []*Scope) b
 		}
 	}
 	return hasWindow
+}
+
+// The coordinator may be outside the selected worker set. Do not expand that
+// set just because a local-only operator has already produced some rows there.
+func (c *Compile) coordinatorQueryWorker() (engine.Node, bool) {
+	if c.addr != "" {
+		for _, worker := range c.cnList {
+			if sameExecutionAddr(worker.Addr, c.addr) {
+				return worker, true
+			}
+		}
+	}
+	return engine.Node{}, false
+}
+
+// A coordinator-local shuffle can consume two single-stream local inputs
+// containing Window operators without serializing either tree. Keep the
+// original fallback for remote or pinned inputs and for existing shuffle reuse.
+func (c *Compile) coordinatorWindowShuffle(node *plan.Node, probe, build []*Scope) (engine.Node, bool) {
+	if len(c.cnList) < 2 || !node.Stats.HashmapStats.Shuffle ||
+		node.Stats.Dop <= 1 || node.Stats.HashmapStats.ShuffleMethod != plan.ShuffleMethod_Normal ||
+		!c.scopesRunOnCoordinator(probe) || !c.scopesRunOnCoordinator(build) {
+		return engine.Node{}, false
+	}
+	if _, pinned := sinkScanDependencyNode(probe, build); pinned {
+		return engine.Node{}, false
+	}
+	worker, ok := c.coordinatorQueryWorker()
+	return worker, ok && int(node.Stats.Dop) <= worker.Mcpu
 }
 
 // JoinMap is a process-local dependency, not a remotely transported result.

@@ -6885,8 +6885,16 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 		rs := c.compileProbeSideForBroadcastJoin(node, left, right, probeScopes)
 		return c.compileBuildSideForBroadcastJoin(node, rs, buildScopes)
 	}
-	if hasODKUParentLookup(node) || containsStatementInvariantDiagnosticInList(c.proc, node.OnList) ||
-		c.joinNeedsLocalWindow(node, probeScopes, buildScopes) {
+	var windowTargets engine.Nodes
+	mustGather := hasODKUParentLookup(node) || containsStatementInvariantDiagnosticInList(c.proc, node.OnList)
+	if !mustGather && c.joinNeedsLocalWindow(node, probeScopes, buildScopes) {
+		if owner, ok := c.coordinatorWindowShuffle(node, probeScopes, buildScopes); ok {
+			windowTargets = engine.Nodes{owner}
+		} else {
+			mustGather = true
+		}
+	}
+	if mustGather {
 		// Keep WINDOW local: it has no remote encoding. The same local
 		// stage also gives statement-invariant ON diagnostics a single owner.
 		// Neither shuffle nor parallel copies may independently evaluate
@@ -6907,7 +6915,7 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 		!scopesContainOperator(buildScopes, vm.MergeRecursive) {
 		if node.Stats.HashmapStats.Shuffle {
 			return c.compileShuffleJoinWithBuildLeft(
-				node, left, right, probeScopes, buildScopes, true)
+				node, left, right, probeScopes, buildScopes, true, windowTargets)
 		}
 		return c.compileBroadcastAsofBuildLeft(node, left, right, probeScopes, buildScopes)
 	}
@@ -6916,7 +6924,7 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 			node.Stats.HashmapStats.Shuffle = false
 			node.Stats.HashmapStats.ShuffleColIdx = -1
 		} else {
-			return c.compileShuffleJoin(node, left, right, probeScopes, buildScopes)
+			return c.compileShuffleJoinWithBuildLeft(node, left, right, probeScopes, buildScopes, false, windowTargets)
 		}
 	}
 
@@ -6969,14 +6977,18 @@ func (c *Compile) compileShuffleJoin(
 	leftscopes, rightscopes []*Scope,
 ) []*Scope {
 	return c.compileShuffleJoinWithBuildLeft(
-		node, left, right, leftscopes, rightscopes, false)
+		node, left, right, leftscopes, rightscopes, false, nil)
 }
 
 func (c *Compile) compileShuffleJoinWithBuildLeft(
 	node, left, right *plan.Node,
 	leftscopes, rightscopes []*Scope,
 	asofBuildLeft bool,
+	windowTargets engine.Nodes,
 ) []*Scope {
+	if len(windowTargets) != 0 {
+		return c.compileDistributedShuffleJoin(node, left, right, leftscopes, rightscopes, windowTargets, false, asofBuildLeft)
+	}
 	stageNodes, hasLocalDependency := c.shuffleJoinStageNodes(leftscopes, rightscopes)
 	if !hasLocalDependency &&
 		len(stageNodes) == 1 && len(leftscopes) == 1 && len(rightscopes) == 1 &&

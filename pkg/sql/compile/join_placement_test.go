@@ -209,10 +209,23 @@ func TestJoinWindowStagePlacement(t *testing.T) {
 func TestCompileLocalShuffleKeepsWindowInputs(t *testing.T) {
 	const dop = int32(2)
 	nodes := engine.Nodes{{Id: "local", Addr: "local:6001", Mcpu: int(dop)}}
+	t.Run("one CN", func(t *testing.T) {
+		checkLocalWindowShuffle(t, nodes, dop)
+	})
+	t.Run("two CNs with complete local window outputs", func(t *testing.T) {
+		checkLocalWindowShuffle(t, append(nodes, engine.Node{Id: "remote", Addr: "remote:6001", Mcpu: int(dop)}), dop)
+	})
+}
+
+func checkLocalWindowShuffle(t *testing.T, nodes engine.Nodes, dop int32) {
+	t.Helper()
 	c := newCompileForShuffleJoinTest(t, nodes)
 	probe := c.compileWin(newRowNumberWindowNodeForTest(), []*Scope{newShuffleJoinTestScope(t, nodes[0], 1)})
 	build := c.compileWin(newRowNumberWindowNodeForTest(), []*Scope{newShuffleJoinTestScope(t, nodes[0], 1)})
 	join := newShuffleJoinTestNode(dop)
+	if len(nodes) > 1 {
+		join.Stats.HashmapStats.ShuffleMethod = plan.ShuffleMethod_Normal
+	}
 	join.JoinType = plan.Node_OUTER
 	left := &plan.Node{Stats: &plan.Stats{Dop: dop}, ProjectList: []*plan.Expr{makeMarkJoinTestColumn(0, 0, true)}}
 	right := &plan.Node{Stats: &plan.Stats{Dop: dop}, ProjectList: []*plan.Expr{makeMarkJoinTestColumn(1, 0, true)}}

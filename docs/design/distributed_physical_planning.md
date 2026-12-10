@@ -378,6 +378,225 @@ that query. This is the bounded, read-only continuation requested for
 executable validation and decision structure; production integration remains
 the next reviewed design boundary.
 
+### Real compiler inputs and bounded exchange comparison (r5)
+
+The preceding ABBA establishes a real benefit of an alternative but cannot
+use its executed rows as a planning input. Observe the existing inner-hash
+join boundary after child scopes and projected slots are constructed, before
+the join mutates those scopes. This increment is a read-only adapter to the
+shadow kernel; enable observation only in the private compile inventory.
+
+* Use `ProjectList` types after remap. Estimate dense vector cell bytes per
+  row (the cell representation underlying `Vector.Size`, excluding varlen
+  area and serialization overhead) and declared retained row width via
+  `MaterializedDeclaredRowSize`. Keep both conditional payload estimates;
+  neither is a measured wire width or a real memory upper bound. Do not
+  interpret intermediate `Stats.Rowsize` or whole-table scan width as
+  projected data. Unknown/default stats, invalid widths and overflow are
+  unknown; estimated zero is not proof of an empty relation.
+* Resolve the actual source scope owners against the selected CN snapshot.
+  Sum their physical lanes for diagnostics, not for inferring row fractions.
+  Reuse the ordinary compiler's owner identity and its gather collector
+  rule (`newMergeScope` uses the current CN). Do not infer independent host,
+  disk, NIC or remote memory capacity from CN identity. The local existing
+  query budget snapshot, if present, is a hint only; observation must not
+  open a resource generation or acquire capacity.
+* For a fixed total estimated payload with unknown source fractions, derive
+  the min/max remote work from possible source/target owners, including both
+  gather and replication hops. A missing repartition fraction means its
+  distribution is unknown, not 50%. Separately replay equal owner/target
+  fractions as an explicitly labeled uniform scenario using the same
+  `EstimateJoinExchange` accounting. The envelope is conditional on the
+  supplied projected volume, not a statistical confidence interval or an
+  upper bound on serialized bytes. For a known fixed routing map, preserve
+  its fractions. Unknown bytes propagate except where zero movement is
+  structurally proved.
+* Surface a build resident *component projection* (retained declared rows
+  plus the existing worst-key-width `EstimateStringHashMapSize` cell
+  estimate) using estimated rows. Reuse the existing residual-inequality
+  prefilter risk estimate when applicable. For uniform shuffle, account for
+  each bucket's cell allocation, and for broadcast, one complete shared
+  build per probe CN. This projection excludes other live data, skew,
+  descriptors, auxiliary selection memory, spill and row-estimate error;
+  it must not be substituted for the complete `MemoryEnvelope` required
+  to select a production candidate.
+* Restrict the first adapter to normal, simple multi-CN shuffled INNER
+  hash joins whose inputs have ordinary scheduled owners, no pinned/recursive
+  or local Window dependency, and positive DOP. Any excluded shape keeps
+  the legacy decision with its reason. Gather and broadcast are conditional
+  join-local configurations until downstream property and runtime-filter
+  replanning is proved; report the cost scenarios but mark them ineligible
+  for production selection. The shadow review consumes real inputs and
+  preserves the legal reference when capacity, cost or legality is incomplete.
+
+There is no query- or benchmark-specific rule, added public explain field,
+background task, protocol, or change to the normal `compileJoin` path in
+this increment. The private observer calls the adapter and records it for
+every captured join; its temporary hook/export is not in the product tree.
+Work is bounded by the join's slots, scope trees, selected owners and at
+most three candidates. Validation: typed width and owner-attribution
+counterexamples, unknown distribution and known zero movement, complete
+build replicas and risk projection, and an actual 1T compile inventory with
+the prior Q24/Q65 observations as an independent oracle. This scoped shadow
+adapter is the approved direction of the continuation; the production
+property/selection integration remains a distinct design review boundary.
+
+The uniform scenario is useful for finding alternatives to measure, not for
+selecting them. An independent measured counterexample has both inputs
+range-scanned on the join key (one through a key-preserving broadcast join).
+Its repartition largely routes within the originating CN even though the
+uniform scenario predicts a large cross-CN transfer. Broadcast duplicates
+the build and increases observed work and elapsed time. This is a real
+distribution difference, not a row-width calibration error.
+
+The next cost input is delivered range locality. Derive scan owners from
+the actual `CNCNT`/`CNIDX` mapping and the scan routing convention; derive
+join owners from the exact execution bucket mapping and typed boundaries.
+Preserve key lineage through projections, filters and proven local joins.
+`ObjectRangeBucket` chooses an owner using a sort-key zone-map midpoint,
+not a guarantee that every row belongs to that owner's interval. Matching
+sort-key names or the `Range` flag therefore cannot prove a zero exchange.
+Only count an object as wholly local when its complete key bounds (and
+NULL handling) fit the target owner's routing interval; treat overlapping,
+appendable, unproved or unavailable objects separately. Range expansion is
+currently deferred to reader construction, so an observation before that
+point must not treat unavailable object bounds as a known byte fraction.
+Reuse metadata already available to the scan/statistics path and preserve
+the uncertainty envelope when coverage is incomplete. Do not introduce a
+second scan merely to optimize a join. Before choosing a different join
+configuration, also regenerate the shuffle-specific build-ready PASS
+dependency and any downstream distribution consumers; this dependency is
+not interchangeable with an optional selective runtime filter.
+
+### Equivalent shuffle keys and range affinity (r6, shadow input)
+
+Choosing Broadcast is not the only way to reduce cross-CN traffic. A hash
+join with multiple ordinary equality predicates can partition on any admitted
+equality key while retaining all predicates in the hash lookup. The current
+planner prefers proven reuse, then the first eligible condition; predicate
+order alone does not represent existing scan locality. Before altering the
+join algorithm, compare the admitted keys using the delivered input layout.
+
+The first read-only affinity input uses the finalized plan and actual child
+scopes, not the transient first shuffle-planning pass (a small Hybrid child
+can be disabled by the second pass). Trace a bare typed output column through
+projections, filters and probe-preserving non-shuffled INNER joins to an
+ordinary range scan. Require each output scope to retain that scan as its
+source and the actual scan `CNCNT`/`CNIDX` mapping to cover the selected
+join owners in order. A gather, missing/mismatched owner, computed key,
+shuffle, aggregate or unproved lineage supplies no affinity evidence.
+
+The affinity record identifies a candidate key and its source scans, their
+range metadata, and actual owner layout. No claim of zero remote bytes is
+made: object midpoint assignment, range boundaries, skew and NULL rows still
+matter. The reference is never replaced merely because both keys have range
+scans. Compare alternatives experimentally at the existing early shuffle-key
+selection owner, preserving hash predicates, RF dependencies and downstream
+reuse. A future consumer that changes the physical key must revalidate such
+reuse and its routing bounds. No persisted state, new read, protocol, public
+configuration, per-row work or normal execution change belongs to this
+shadow increment. Its cost is bounded by the number of equality predicates
+times lineage depth and source scopes; types and owner identity are checked
+at the compiler's actual projection boundary.
+
+### Executable equivalent-key comparison (r7, private validation)
+
+Use the finalized child scopes and real query-worker order. Form a candidate
+range shuffle by applying the probe scan's existing range metadata to another
+bare, same-type integer equality. Preserve all ON predicates, join algorithm,
+number of owners, DOP, receiver count and the existing shuffle-ready RF pair.
+Reuse the planner's existing per-key eligibility check. Do not change the
+logical plan object: a compile-local node/statistics copy is the source for
+both shuffle arguments, hash build and probe. Reject a candidate if any direct
+consumer can reuse the original layout, if the join is not a normal simple
+INNER hash join, or if the actual inputs have pinned/local-only dependencies.
+Single-CN, TP, prepared, expression keys and unknown placement keep the
+reference. This restriction avoids changing the retry's logical state or
+requiring a new property invalidation protocol.
+
+Calculate an explicit **uniform integral key-domain scenario**, distinct from
+uniform source-owner traffic. Normalize signed/unsigned values to ordered
+integer intervals. Use the existing range routing helper's typed histogram
+cuts or its exact min/max integer step, and group consecutive target buckets
+by owner (the actual execution mapping). Given source domain and source cuts,
+intersect each source owner's key interval with its target interval to compute
+local fraction; charge the complement as remote, including differing cut
+positions. Also estimate the largest target bucket and owner fraction on the
+same domain. These are conditional key-value fractions, not observed row
+shares: object midpoint assignment, filters, hot keys, duplicated rows, stale
+stats and NULLs can invalidate the uniform scenario. If usable exact routing
+metadata is missing, keep locality unknown and separately retain the existing
+equal-owner transfer scenario. Do not convert unknown into a zero exchange.
+
+Use the projected dense and declared payloads of both inputs and choose a
+private trial only if both scenarios reduce total transfer. Preserve the
+legacy key on ties or incomplete input, and reject a scenario that places
+an entire input in one bucket. Report the expected resident component
+per bucket/owner and the same total-row risk case; do not treat them as a peak
+memory bound or assume a remote CN grant. The unchanged real admission/spill
+paths and per-CN experiment guard remain authoritative. Alternative key
+choices are evaluated only in the private compiler validation consumer until
+the wider evidence and risk review is complete. The strict production
+alternative selector still requires complete resource/capacity evidence;
+this trial does not relax that contract.
+
+Compared with a new broadcast decision, this retains the existing RF dependency
+and number of builds; compared with a logical predicate-order rule, it has the
+actual owner topology and leaves the one-CN plan unchanged. No added data IO,
+runtime operator, protocol, global state or public setting. Work is bounded by
+the number of eligible predicates and routing buckets. Validate the arithmetic
+against actual bucket routing, missing/misaligned layouts, skewed domain,
+overflow and reuse controls. Compile the complete TPC-DS inventory; exercise
+the automatically selected alternatives and unchanged controls on the same
+two-CN instance, with result hashes, elapsed time, CPU, network and memory.
+Keep one-CN TPC-H plan replay unchanged. This phase is a private executable
+experiment, not approval for default production selection.
+
+The executable comparison validates the two-sided range opportunity, including
+the same result, unchanged build count and reduced wire payload, but also
+finds one-sided alternatives which reduce almost all measured cross-CN traffic
+without reducing elapsed time. Consequently the conditional transfer estimate
+must remain a work input, not a substitute for the resource/critical-path
+decision. Keep one-sided unknown distributions out of default selection;
+the remaining cost gap needs delivered shuffle-output properties, per-stage
+blocking/overlap and calibrated sender/IO capacities. Do not turn measured
+success or failure of a named query into an admission threshold. The normal
+compile path is unchanged by this trial; only the private consumer can apply
+the compile-local node copy.
+
+### First default physical decision: equivalent range keys (r8)
+
+Move the equivalent-key choice to the normal join lowering boundary, after the
+query workers and child scopes have been selected. The policy in `sql/physical`
+consumes typed candidate costs; `compile` adapts existing logical statistics and
+scope properties and lowers the selected compile-local node. This establishes
+one production decision owner without changing the logical plan or scheduling
+another set of workers. No special SQL, session setting, trial marker, or new
+execution operator is required.
+
+Only compare legal candidates in the same execution family as the reference:
+normal simple INNER range shuffle, identical join predicates, owners, lanes,
+build count and RF readiness dependency. Retain the reference for reuse,
+pinned/local-only inputs, prepare, single CN and unknown placement. Require
+range evidence on both inputs of the alternative, a nondegenerate bucket
+scenario, and strictly lower dense and declared transfer estimates. Both the
+estimated resident component and the all-rows-in-one-bucket component scenario
+must fit the local query ceiling/remainder, obtained read-only from the same
+memory policy that admission uses. These are scenario checks, not a grant,
+remote resource guarantee or elapsed-time bound; admission and spill continue
+to own real execution memory. Unknown evidence or no dominating candidate keeps
+the reference. No new coefficients or query-specific thresholds.
+
+Review decision: proceed with this limited default consumer rather than the
+one-sided experimental policy (measured transfer savings but possible latency
+regressions), or a global physical CBO (requires more delivered-property and
+capacity evidence). Other algorithm/placement alternatives retain their strict
+review gate. Selection is query-local, bounded by the existing predicate/lineage
+and routing-bucket search, with no new shared state or wire/persistence change.
+Validate actual default lowering, unchanged legacy choice for missing evidence,
+reuse and capacity counterexamples, one-CN plan equality and real two-CN SQL
+results/traffic/elapsed time. Passing model tests alone is not delivery proof.
+
 ### First physical optimizer increment: read-only alternatives
 
 Use post-remap logical nodes and query-local, typed edge slots as the input to

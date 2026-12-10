@@ -15,6 +15,8 @@
 package connector
 
 import (
+	"time"
+
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -41,7 +43,9 @@ type Connector struct {
 }
 
 type container struct {
-	sp *pSpool.PipelineSpool
+	sp               *pSpool.PipelineSpool
+	capacityWaitTime time.Duration
+	enqueueTime      time.Duration
 	// pending holds merged rows not yet sent. It is allocated from pendingMP
 	// once per execution, reused after every send, and freed by Reset and Free.
 	pending   *batch.Batch
@@ -170,6 +174,13 @@ func (connector *Connector) Reset(proc *process.Process, pipelineFailed bool, er
 	// A successful end has sent the merged rows; after a failure they are
 	// dropped with the rest of the pipeline's output.
 	connector.ctr.freePending()
+	if connector.OpAnalyzer != nil {
+		stats := connector.OpAnalyzer.GetOpStats()
+		stats.AddExtraStat("ExchangeOutputCapacityWaitNanos", connector.ctr.capacityWaitTime.Nanoseconds())
+		stats.AddExtraStat("ExchangeLocalEnqueueNanos", connector.ctr.enqueueTime.Nanoseconds())
+	}
+	connector.ctr.capacityWaitTime = 0
+	connector.ctr.enqueueTime = 0
 	terminalSignal := process.BuildCleanupSignal(pipelineFailed, err)
 	terminalErr := terminalSignal.TerminalErr()
 	effective, published := connector.publishTerminalWithLog(proc, terminalSignal)

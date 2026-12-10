@@ -1,0 +1,286 @@
+# Distributed physical planning: properties, exchange and placement
+
+Status: draft for design review. This describes a series, not an approved
+implementation. Initial scope is analytical SELECT queries; existing local
+query paths and distributed correctness constraints remain authoritative.
+
+## Motivation and evidence
+
+The logical optimizer currently chooses shuffle flags using cardinalities and
+heuristics. `pkg/sql/schedule` selects eligible query workers, scan workers and
+stage workers. The compiler then builds scopes and sometimes changes the
+earlier strategy to satisfy execution restrictions. Neither stage has a
+complete description of the actual distribution required by its consumer.
+
+On a TPC-DS 1T plan inventory at revision `1b0fb08e35`, one CN and two CNs
+produced identical logical plans for all 103 statements. Both used 14 cores,
+55 GiB per CN, the same shared data and spill configuration. The physical
+scope count increased from 1997 to 13619. In particular:
+
+* Q51's three Window operators and FULL OUTER join each used 14 workers on
+  one CN, but each used one coordinator worker on two CNs. The compiler
+  changes the selected shuffle join because Window lacks remote encoding.
+* 52 statements had 413 compiled single-lane merge/dispatch boundaries fed
+  by multi-lane shuffle producers. Q64 had 32 such boundaries. These are
+  static topology counts, not measured network traffic or elapsed time.
+* Q4, Q11 and Q74 retained statically empty UNION ALL inputs. This is a
+  separate logical simplification issue, not a reason to change exchange
+  costing or infer emptiness from estimated zero rows.
+
+The goal is to make the physical decision legal, explainable and cost-aware,
+not to force every analytical operator onto every eligible CN. Do not regress
+one-CN execution or transaction/ingress-affine paths. Do not require exact
+statistics. Do not replace the logical optimizer or the scope runtime.
+
+## Ownership and contracts
+
+* Logical planner owns relational semantics, equivalence/lineage, expressions
+  and estimated cardinality and width. It may suggest physical algorithms but
+  does not commit a scope topology.
+* Scheduler owns the admissible worker snapshot and hard placement constraints
+  (query intent, draining state, pool membership, ingress ownership, DOP and
+  resource limits). The optimizer may choose a subset, never expand the set.
+* Physical planner owns query-local alternatives and chooses a legal stage DAG
+  with explicit exchange requirements. All candidates are immutable during
+  cost comparison. No network resources, goroutines or memory admission are
+  acquired by this component.
+* Compiler lowers the selected DAG into existing Scope, operator, dispatch
+  and receiver primitives. It must establish or validate the promised
+  properties and cannot silently turn a selected parallel stage into a serial
+  one. If a capability proof fails before execution, use a legal alternative
+  and retain the reason; never run an invalid candidate.
+* Runtime owns pipeline lifecycle, actual query grants, backpressure, spills,
+  receiver registration, delivery and terminal cleanup. Planning estimates
+  never become reservations or weaken runtime resource enforcement.
+
+## Physical properties
+
+For each stage output, carry only facts needed to decide a legal consumer:
+
+| Property | Meaning |
+| --- | --- |
+| Placement | Actual admissible owners; distinguish coordinator-local, remote-capable and owner-pinned state. |
+| Distribution | Unknown, singleton, replicated, or partitioned by typed expressions. Object scan assignment is not proof of row-key distribution. |
+| Bucket identity | Hash/range algorithm, equality and NULL semantics, bucket count, exact bucket-to-owner mapping and (for range) boundaries. Same key alone is insufficient for reuse. |
+| Ordering | Ordered expression prefix, direction, NULL/collation semantics, and scope of order (per lane, partition, or global). |
+| Completeness | Whether each logical partition is complete at an owner, including final versus partial aggregate state. |
+| Parallelism | Physical lanes per owner, including consumers that must have one lane. Not equivalent to the number of selected CNs. |
+
+Join output distribution requires type/lineage proofs for its join kind;
+FULL OUTER JOIN cannot claim the nullable left key as the output owner key.
+For example, a compatible coalesced equality key can represent ownership,
+but that must be proven with unmatched and NULL rows. Projection can retain,
+translate or invalidate properties, never manufacture them. A grouped aggregate
+can be final locally only when all rows for its group belong to that owner.
+Window can evaluate locally only when all rows for each PARTITION BY value
+belong to one owner and local sorting supplies the required ORDER BY. A global
+window is not a partitioned window. A partially computed window result is not
+automatically mergeable.
+
+Separate delivered properties from required properties. `Satisfies` uses
+semantic expressions/lineage and exact owner identity; unknown means no proof.
+For a consumer with multiple requirements, add explicit enforcers (local sort,
+local exchange, gather, broadcast, or key repartition) and propagate their
+delivered properties. A stage with a local dependency or nonremoteable operator
+must remain on its owner until a legal materialized output boundary; having a
+remote-capable downstream operator does not make the upstream subtree remoteable.
+
+## Candidate selection and cost
+
+Start with bottom-up alternatives for each physical stage, not an exhaustive
+rewrite of the join order. Keep the existing plan as a legal reference when
+possible. Enumerate only implementable alternatives: local execution,
+distributed repartition, broadcast build, and proven distribution reuse.
+For aggregates compare partial/final state transfer with row transfer; for
+Window compare local partitions, distributed complete partitions and gather.
+Do not add speculative operators that the executor cannot run.
+
+Estimate output bytes using projected types and the stats estimate, with bounded
+uncertainty. Estimate CPU work, storage reads/cache locality, exchange startup,
+serialization and transfer, concurrent lane bottlenecks, build/sort state and
+spill. For broadcast count actual receiving CN replicas, not worker count when
+workers share a build. For repartition account for remote fraction, bucket skew
+and reuse; receiver entries are a startup/resource estimate, not payload bytes.
+Compare elapsed critical paths, rather than summing stages that overlap. Costs
+must use the selected worker set and actual lane limits, not machine-wide cores.
+
+Use finite estimates and conservative bounds for unknown stats; retain the
+previous legal plan when cost uncertainty does not establish a meaningful
+benefit. Bound search by a small fixed maximum number of nondominated alternatives
+per stage, reuse equivalent property signatures, and bound planning time by the
+existing query context. Tie-break deterministically. The first shadow model
+will report estimates separately from observations; no coefficient will be
+tuned against query identifiers or a single benchmark. Calibrate bandwidth,
+startup and CPU on component measurements and matched actual stage metrics.
+
+### First physical optimizer increment: read-only alternatives
+
+Use post-remap logical nodes and query-local, typed edge slots as the input to
+the first shadow pass. A slot is `(producer node ID, output column index)`
+within one plan; projected aliases are translated only for direct column
+references with preserved type and equality semantics. No expression-text
+comparison, estimated NDV equality, or matching column names establish reuse.
+Nontrivial expressions, casts, grouping sets and unsupported join kinds drop
+the property until a specific semantic proof exists. The existing compatible
+COALESCE/full-join proof is a useful future rule, not an implicit default.
+
+The proposed in-memory stage record has a node ID, input edges, delivered and
+required properties, candidate worker set, exchange kind, legality reason and
+cost terms. The property record contains a distribution kind, ordered key slot
+list, exact bucket layout descriptor (algorithm and boundaries), worker/lane
+assignment, completeness, and order prefix. It is internal Go state, not a
+protobuf/catalog field. The existing `schedule.Worker` identity and the
+shuffle routing implementation are the authorities for worker/bucket identity;
+do not independently reimplement range-boundary rounding or hashing.
+
+For the first increment, keep the logical topology fixed. Process each node
+once, in dependency order, and compare at most four candidate placements
+(legacy, local/gather, repartition, broadcast/reuse as applicable); do not
+enumerate Cartesian combinations of child candidates. At most four records per
+node, with key/order lists bounded by the node's expressions. Abort shadow
+analysis on context cancellation or malformed/missing metadata. Log/report an
+unknown proof instead of inventing an alternative. This intentionally trades
+optimal search for a bounded and reviewable initial cut. A later optimization
+pass can retain multiple nondominated child deliveries when there is evidence
+that the larger search pays for itself.
+
+Costs are reported as components with input confidence, not one unexplained
+score. A simple two-CN example: for unpartitioned inputs of estimated sizes
+`L` and `R`, symmetric repartition has an approximate remote payload
+`(L+R)/2`, while broadcasting the build has `R`. This is only a traffic model;
+memory admission, actual owners, reuse, skew, startup and sender saturation may
+reverse the choice. A missing reliable output width produces an unknown byte
+estimate. In particular, `Stats.Rowsize=100` is often a fallback for
+intermediate nodes, not measured communication width. Use typed projected
+width bounds (reuse `plan.MaterializedDeclaredRowSize` for declared retained
+width, not as an exact wire size) and report uncertainty. Use the existing
+`ExecutionResourceGeneration.AvailableMemory` snapshot for a local capacity
+hint; it is not a grant and must not replace admission. For a residual
+inequality, preserve the separation already present in
+`residualInequalityBuildCapacityBound`: expected build output is a cost input,
+prefilter output is a conservative capacity input. Use the existing runtime `NetworkIO`
+analyzer and RPC byte counters to calibrate on real runs. The first shadow
+pass never changes execution and therefore can be evaluated without choosing
+a speculative cost constant. It must match existing reuse decisions when the
+proof is complete and expose the missing property when they disagree.
+
+The first consumption boundary will be the already-supported join shuffle
+placement. The compiler must verify the requested bucket mapping and actual
+scope owners before reuse. An unknown or lost property requires the existing
+safe redistribution or gather path, not a partial final result. This limits
+the first production change to a known existing consumer before migrating
+Group and Window. Physical properties do not bypass current correctness
+guards such as nonremoteable operators, pinned inputs or invariant diagnostics.
+
+## Execution capability work, independently staged
+
+1. Restore existing local parallelism after a completed local Partition/Window
+   in multi-CN queries. This is a focused correction: no new remote encoding,
+   partition semantics or communication protocol. The local completion and
+   ownership preconditions, not global CN count, decide reuse.
+2. Distributed Window: repartition on the complete window partition key when
+   needed, or retain distribution when a proof exists; sort and evaluate each
+   complete partition at its owner. Use the existing bounded shuffle/dispatch
+   and execution admission path. A Window wire representation must serialize
+   all expression/frame/types/spill configuration (never live state); encode
+   and decode reconstruct the same operator and use the normal operator
+   prepare/call/reset lifecycle. A global window remains gathered unless a
+   separately proven distributed algorithm exists. No on-disk/catalog changes;
+   MatrixOne uses full-cluster shutdown upgrades. The remote representation,
+   memory budget division and integration tests require their own design
+   closure before production implementation.
+3. Exchange: first quantify the cost of the current one-lane sender boundary.
+   Compare keeping one sender, parallel streams with explicit producer
+   identities, and CN-level multiplexing. All must preserve row routing,
+   backpressure and per-producer ordering/terminal semantics. Do not simply
+   remove the compiler merge/panic guard. Existing registration associates one
+   receiver UUID with a producer; changing producer multiplicity requires
+   explicit registration ownership, bounded credits, exact END accounting,
+   cancel/error propagation and cleanup. Choose the transport work only after
+   profiling and a protocol design review.
+
+### Window execution closure to design next
+
+The current `window.Window` contains `WinSpecList`, `Fs`, materialized
+`Aggs`, `PartitionTopN`, and `SpillThreshold`, plus a query-owned runtime
+container. Its clone path in `compile/operator.go` already transfers those
+configuration fields. The missing remote instruction should transfer the same
+configuration, using existing `pipeline.Aggregate` and the paired
+`convertToPipelineAggregates`/`convertToAggregates` helpers for evaluated
+aggregate configuration. Do not reevaluate coordinator-bound aggregate
+configuration on a remote CN or serialize live container/vector/mpool state.
+The decoder constructs a fresh operator; ordinary `Prepare` materializes
+runtime frames, and existing query lifecycle owns `Reset`/`Free`. Until the
+frame/session semantics are proven, restrict distributed selection to the
+existing simple column/literal window capability and non-prepared AP paths.
+The same semantic guard must be used for all equivalent queries.
+
+The physical path is `final keyed producer -> compatible local sort ->
+Partition -> Window -> next consumer`. An existing complete group bucket is
+the natural owner, provided the window partition key contains its routing
+key with matching equality semantics. If ownership cannot be established,
+perform one explicit exchange at a legal boundary, or use the existing gather
+fallback. In the first implementation restrict to final (not partial) group
+outputs and existing supported key types. Reuse the group/join ownership
+proofs in `window_group_partition.go`, but replace the implicit one-CN
+assumption with an exact delivered-layout proof. Do not permit cross-CN
+shipping of a local-state dependency. Per-owner memory admission and summed
+spill thresholds must be derived from the actual selected lane count, not
+re-multiply the original query-wide window budget by CN count. Validate global
+windows, unmatched/NULL join rows, identical key with incompatible mapping,
+projection dropping a key, one-/two-CN results, remote operator serialization,
+early cancellation and configuration/frame reconstruction independently.
+
+For Q51 this targets a specific necessary property: both sales streams
+grouped by (item, date) must deliver complete item partitions; after the
+windows they can join on (item, date) at compatible owners; the final window
+needs a proved coalesced item key. It does not require a query-specific rule,
+hard-coded date ranges, an assumed unique item count, or exact NDV estimates.
+
+## Rollout, bounds and validation
+
+Phase A is an offline/observational plan inventory and calibration. Phase B
+introduces a query-local shadow physical selection, with no changed execution;
+explain both selected and existing legacy strategies and the reason for any
+missing proof. Phase C consumes decisions for one supported stage family at a
+time; retain a legal legacy fallback while coverage is incomplete. No persistent
+stats/schema change, new long-lived worker or external service is required.
+The planner consumes existing session and scheduler constraints, not new
+privileges or cross-tenant input. Bound alternative count and metadata to query
+size. Discard query-local state on compile failure, cancellation, or retry;
+do not retain it in prepared plans unless topology-sensitive state is rebuilt.
+No runtime fallback after a partially executed stage: use existing query
+failure/cancellation semantics. Remove legacy duplicate decisions only after
+the new owner covers the corresponding path.
+
+Validation: typed property satisfaction and counterexamples (bucket mismatch,
+NULL/unmatched rows, partial aggregation, projection, pinned and remote
+operators); deterministic scope placement; real one-/two-CN SQL result
+comparisons; exchange/Window end, error, cancel and memory bounds where the
+runtime changes; per-stage actual rows/bytes, CPU, queue waits, spill and peak
+memory. Use the existing 103-statement inventory to detect changes and targeted
+TPC-DS scale tests to establish benefit, with one-CN TPC-H plan/result controls.
+Performance acceptance is reduced measured critical-path time without new
+correctness or resource failures, not a target scope count or a forced CN count.
+
+## Alternatives and review decisions
+
+* Keep per-operator compiler heuristics: lowest implementation cost, but no
+  shared proof or cost model and continued silent placement changes. Retain
+  only as the fallback and for constraints not yet modeled.
+* Replace the logical planner with a full memo-based optimizer (the Cascades
+  approach): supports global alternatives, but substantially larger migration,
+  cardinality, rule, and testing surface. Not required to fix the observed
+  physical placement problem.
+* Add a query-local physical property/cost layer after the logical optimizer:
+  selected direction, incremental, compatible with the existing scheduler
+  and compiler. This follows the established distinction between required
+  physical properties and enforcers in Graefe's Cascades framework, without
+  requiring a full memo engine in the first increment.
+
+Open design decisions before production implementation: exact typed property
+representation after column remapping; candidate and planning-budget policy;
+stage boundary representation and validation interface; calibration/uncertainty
+rules; separate remote Window and exchange protocol designs. The initial
+local bug fix is independent of these decisions. Do not approve the larger
+feature until the above choices and their review record are closed.

@@ -6760,6 +6760,9 @@ func walkUnmergedStarSources(te tree.TableExpr, visit func(tree.TableExpr) bool)
 	case *tree.ParenTableExpr:
 		return walkUnmergedStarSources(tbl.Expr, visit)
 	case *tree.AliasedTableExpr:
+		if pageTableFunctionSource(tbl.Expr) != nil {
+			return visit(te)
+		}
 		switch source := tbl.Expr.(type) {
 		case *tree.TableName, *tree.Select, *tree.Subquery:
 			return visit(te)
@@ -6773,7 +6776,7 @@ func walkUnmergedStarSources(te tree.TableExpr, visit func(tree.TableExpr) bool)
 		case *tree.JoinTableExpr:
 			return tbl.As.Alias == "" && walkUnmergedStarSources(source, visit)
 		}
-	case *tree.TableName, *tree.Select, *tree.Subquery:
+	case *tree.TableName, *tree.Select, *tree.Subquery, *tree.TableFunction:
 		return visit(te)
 	}
 	return false
@@ -6875,6 +6878,9 @@ func (builder *QueryBuilder) cteScopedOutputNames(ref *CTERef, useCtx *BindConte
 		for leaf != nil {
 			switch t := leaf.(type) {
 			case *tree.AliasedTableExpr:
+				if tf := pageTableFunctionSource(t.Expr); tf != nil {
+					return pageTableFunctionAliasNames(tf, t.As.Cols)
+				}
 				if len(t.As.Cols) > 0 {
 					cols := make([]string, 0, len(t.As.Cols))
 					for _, c := range t.As.Cols {
@@ -6895,6 +6901,8 @@ func (builder *QueryBuilder) cteScopedOutputNames(ref *CTERef, useCtx *BindConte
 					return headings(t.Select, scope)
 				}
 				return nil
+			case *tree.TableFunction:
+				return tableFunctionOutputNames(t)
 			case *tree.TableName:
 				if scope == nil {
 					return nil

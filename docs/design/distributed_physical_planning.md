@@ -104,6 +104,98 @@ and reuse; receiver entries are a startup/resource estimate, not payload bytes.
 Compare elapsed critical paths, rather than summing stages that overlap. Costs
 must use the selected worker set and actual lane limits, not machine-wide cores.
 
+### Resource topology and shared capacity (revision r2)
+
+CN count is not a resource multiplier. A scheduler worker is an execution
+address, not necessarily a physical host. In the current 129 experiment two
+CNs have disjoint 14-core/55 GiB allocations on two NUMA nodes, but share the
+same `/data3` NVMe, MinIO service and relay; CN-to-CN traffic uses a local
+transport. The storage service and disk do not gain capacity when another CN
+is selected. A real cluster can have independent local disks and CPU pools
+while still sharing an object-store endpoint, a NIC or a network link.
+
+The first read-only resource model consumes one immutable topology snapshot:
+
+* Capacity groups identify real independently bounded resources. A group
+  has an ID, units (CPU core-seconds or bytes), and a rate in those units per
+  second. A worker's CPU demands may charge both its quota and a shared host
+  CPU pool. Its object-read demands charge each bottleneck on its storage
+  path (e.g. endpoint, disk, NIC). A directed exchange route charges its
+  actual endpoint/link groups once each. Distinct work on a common group
+  adds; duplicated membership of the same path does not multiply its work.
+* The scheduler supplies admissible workers, with the topology adapter
+  resolving stable worker/host/resource identities. Configuration and
+  measured/calibrated sustainable rates are separate inputs. The 129 adapter
+  is an explicit experiment snapshot; it must not infer a real cluster's
+  shared or independent storage by comparing addresses or worker count.
+  Unknown rate, work or route stays unknown. A zero *known* workload is
+  different from unknown. A capacity is not a memory grant; existing runtime
+  admission still owns hard limits. No new persistent state, RPC, tenant
+  exposure, calibration service, or background worker is introduced here.
+* Cost input is a legal physical alternative with work split by actual
+  owners: CPU core-seconds, physical bytes read (after pruning/cache), and
+  serialized bytes exchanged. Explicit blocking dependencies define regions
+  of the DAG; streaming producer/consumer work within a region can overlap.
+  Replica, serialization, spill and skew work must be charged to the owner
+  that performs it; neither a receiver count nor logical row count alone
+  measures physical transfer. Memory capacity checks and unknown semantics
+  stay owned by the existing legality/admission layer.
+
+For each resource group, total its work across the candidate, then divide by
+the group capacity. Within a region, take the maximum resource time, not a
+sum of overlappable resources. For known blocking predecessors, accumulate
+the longest path of region lower bounds. The candidate's resource/critical
+path lower bound is the maximum of these two results:
+
+```
+group_floor[g] = sum(region_work[g]) / capacity[g]
+region_floor[r] = max(work[r,g] / capacity[g])
+query_floor = max(max(group_floor), longest_blocking_path(region_floor))
+```
+
+This is a capacity floor under the supplied rates/work model, **not** a
+complete elapsed-time predictor or upper bound; unresolved queue waits,
+sender lane limits, startup, sampling uncertainty and cache effects remain
+visible gaps. Rates estimated from observed throughput are scenario inputs,
+not proven physical ceilings. In shadow output report known components and
+unknowns separately. Compare candidate floors and resource demands, but do
+not select a production plan solely on a smaller floor. A credible elapsed
+cost comparison must additionally model calibrated stage/lane costs and
+critical-path interaction. With unknown topology, retain a legal fallback
+instead of assuming separate capacity for each CN.
+
+First implementation scope: a pure, query-local resource accounting kernel
+in `pkg/sql/physical`, no dependency on execution or stored plans. Provide
+explicit worker-to-group and directed-route bindings, work proportional to
+regions, edges and resource memberships (plus diagnostic sorting), finite/checked
+sums, deterministic diagnostics, context cancellation
+and rejection of malformed/forward/cyclic blocking edges. The caller supplies
+topologically ordered regions and at most the existing design's four legal
+alternatives per stage. No runtime resource reservation, goroutine or service ownership.
+The kernel neither constructs nor changes scopes. A lab-only replay adapter
+will use the saved valid 1CN/2CN SQL alternatives, per-CN CPU and S3/RPC
+observations, and vary *only* topology mappings/capacities. This distinguishes
+known resource work from model error and prevents tuning query-specific
+coefficients. Record any mismatch with real elapsed time as an unmet cost
+model requirement, not a reason to alter the fixture.
+
+Verification: equal work on a shared disk/endpoint must have the same aggregate
+I/O floor before and after adding CNs; splitting that resource into independent
+groups must reduce the floor only when the work is actually split. Shared NIC
+read/exchange demands add; CPU quota/host limits, route deduplication, blocking
+versus overlapping stages, missing topology and cancellation each have a
+deterministic counterexample. Use the current 1T observed plans and metrics
+to check same-machine envelopes, then replay the same alternatives with
+explicit independent storage groups and constrained network routes. The
+second topology is a **counterfactual review**, not a real multi-node
+performance claim. Alternative plan/cost review is required before wiring
+decisions to compile. This closes the resource accounting design for the
+bounded private shadow increment (approved direction: current simulation
+first, topology changes for later plan review); larger production selection
+remains draft until stage estimation/calibration and physical properties are
+reviewed. No release contract, wire format, memory admission or execution
+behavior changes in this increment.
+
 Use finite estimates and conservative bounds for unknown stats; retain the
 previous legal plan when cost uncertainty does not establish a meaningful
 benefit. Bound search by a small fixed maximum number of nondominated alternatives

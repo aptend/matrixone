@@ -59,6 +59,9 @@ func TestReviewEquivalentShuffleKeysUsesCostAndPreservesLogicalPlan(t *testing.T
 	require.Equal(t, 1, r.EquivalentKeys.Selected)
 	require.Len(t, r.EquivalentKeys.Keys, 2)
 	require.Less(t, r.EquivalentKeys.Keys[1].DenseRemote.Value, r.EquivalentKeys.Keys[0].DenseRemote.Value)
+	require.Equal(t, 1, physical.SelectEquivalentRangeKey(r.EquivalentKeys.Keys, physical.Known(1<<30)))
+	require.Equal(t, 0, physical.SelectEquivalentRangeKey(r.EquivalentKeys.Keys, physical.Quantity{}))
+	require.Equal(t, 0, physical.SelectEquivalentRangeKey(r.EquivalentKeys.Keys, physical.Known(1)))
 	selected := applyEquivalentShuffleTrial(q, node, r)
 	require.NotSame(t, node, selected)
 	require.EqualValues(t, 1, selected.Stats.HashmapStats.ShuffleColIdx)
@@ -80,6 +83,7 @@ func TestReviewEquivalentShuffleKeysUsesCostAndPreservesLogicalPlan(t *testing.T
 	r.RangeKeys[1].Build = scanRangeAffinity{}
 	d := reviewEquivalentShuffleKeys(q, node, r)
 	require.Equal(t, 1, d.Selected)
+	require.Equal(t, 0, physical.SelectEquivalentRangeKey(d.Keys, physical.Known(1<<30)))
 	require.False(t, d.Keys[1].Build.UsesRangeScenario)
 	require.Equal(t, 0.5, d.Keys[1].Build.RemoteFraction)
 }

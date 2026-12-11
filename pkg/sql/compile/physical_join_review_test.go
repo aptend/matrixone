@@ -123,3 +123,57 @@ func TestReviewJoinBoundaryDoesNotMutateCompilerInputs(t *testing.T) {
 	require.True(t, node.Stats.HashmapStats.Shuffle)
 	require.Equal(t, before, c.proc.ExecutionResourceSnapshot())
 }
+
+func TestSelectPhysicalJoinUsesActualRangeOwners(t *testing.T) {
+	workers := engine.Nodes{{Id: "a", Addr: "a:1", Mcpu: 4}, {Id: "b", Addr: "b:1", Mcpu: 4}}
+	c := newCompileForShuffleJoinTest(t, workers)
+	c.execType = plan2.ExecTypeAP_MULTICN
+	lock := mock_lock.NewMockLockService(gomock.NewController(t))
+	lock.EXPECT().GetConfig().Return(lockservice.Config{ServiceID: "a"}).AnyTimes()
+	c.proc.Base.LockService = lock
+	c.proc.Base.Lim.Size = 1 << 30
+	typ := plan.Type{Id: int32(types.T_int64)}
+	col := func(pos int32) *plan.Expr {
+		return &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: pos}}}
+	}
+	scan := func(id int32, rows float64) *plan.Node {
+		return &plan.Node{NodeId: id, NodeType: plan.Node_TABLE_SCAN,
+			TableDef:    &plan.TableDef{Cols: []*plan.ColDef{{Name: "other", Typ: typ}, {Name: "key", Typ: typ}}, Pkey: &plan.PrimaryKeyDef{PkeyColName: "key", Names: []string{"key"}}},
+			ProjectList: []*plan.Expr{col(0), col(1)},
+			Stats: &plan.Stats{TableCnt: rows, Outcnt: rows, HashmapStats: &plan.HashMapStats{Shuffle: true, ShuffleType: plan.ShuffleType_Range,
+				ShuffleColIdx: typ.Id, ShuffleColMin: 1, ShuffleColMax: 300001}},
+		}
+	}
+	left, right := scan(0, 1000000), scan(1, 100000)
+	node := newShuffleJoinTestNode(2)
+	node.NodeId, node.Children = 2, []int32{0, 1}
+	h := node.Stats.HashmapStats
+	h.ShuffleType, h.ShuffleMethod, h.ShuffleColMin, h.ShuffleColMax = plan.ShuffleType_Range, plan.ShuffleMethod_Normal, 1, 1000000
+	node.RuntimeFilterBuildList = []*plan.RuntimeFilterSpec{{Tag: 1}}
+	node.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{{Tag: 1}}
+	alt := plan2.DeepCopyExpr(node.OnList[0])
+	alt.GetF().Args[0].GetCol().ColPos, alt.GetF().Args[1].GetCol().ColPos, alt.Ndv = 1, 1, 200000
+	node.OnList = append(node.OnList, alt)
+	c.pn = &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{Nodes: []*plan.Node{left, right, node}}}}
+	scopes := func(scan *plan.Node) []*Scope {
+		result := make([]*Scope, len(workers))
+		for i, w := range workers {
+			w.CNCNT, w.CNIDX = int32(len(workers)), int32(i)
+			result[i] = &Scope{NodeInfo: w, RootOp: colexec.NewMockOperator(), DataSource: &Source{node: scan}}
+		}
+		return result
+	}
+	probe, build := scopes(left), scopes(right)
+	before := c.proc.ExecutionResourceSnapshot()
+	selectNode := func() *plan.Node { return c.selectPhysicalJoin(node, left, right, probe, build) }
+	selected := selectNode()
+	require.NotSame(t, node, selected)
+	require.EqualValues(t, 1, selected.Stats.HashmapStats.ShuffleColIdx)
+	require.EqualValues(t, 0, h.ShuffleColIdx)
+	require.Equal(t, before, c.proc.ExecutionResourceSnapshot())
+	build[1].DataSource = nil
+	require.Same(t, node, selectNode(), "unknown build affinity")
+	build[1].DataSource = &Source{node: right}
+	c.execType = plan2.ExecTypeAP_ONECN
+	require.Same(t, node, selectNode(), "single-CN path")
+}

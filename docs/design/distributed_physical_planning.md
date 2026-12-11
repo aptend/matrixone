@@ -564,6 +564,39 @@ success or failure of a named query into an admission threshold. The normal
 compile path is unchanged by this trial; only the private consumer can apply
 the compile-local node copy.
 
+### First default physical decision: equivalent range keys (r8)
+
+Move the equivalent-key choice to the normal join lowering boundary, after the
+query workers and child scopes have been selected. The policy in `sql/physical`
+consumes typed candidate costs; `compile` adapts existing logical statistics and
+scope properties and lowers the selected compile-local node. This establishes
+one production decision owner without changing the logical plan or scheduling
+another set of workers. No special SQL, session setting, trial marker, or new
+execution operator is required.
+
+Only compare legal candidates in the same execution family as the reference:
+normal simple INNER range shuffle, identical join predicates, owners, lanes,
+build count and RF readiness dependency. Retain the reference for reuse,
+pinned/local-only inputs, prepare, single CN and unknown placement. Require
+range evidence on both inputs of the alternative, a nondegenerate bucket
+scenario, and strictly lower dense and declared transfer estimates. Both the
+estimated resident component and the all-rows-in-one-bucket component scenario
+must fit the local query ceiling/remainder, obtained read-only from the same
+memory policy that admission uses. These are scenario checks, not a grant,
+remote resource guarantee or elapsed-time bound; admission and spill continue
+to own real execution memory. Unknown evidence or no dominating candidate keeps
+the reference. No new coefficients or query-specific thresholds.
+
+Review decision: proceed with this limited default consumer rather than the
+one-sided experimental policy (measured transfer savings but possible latency
+regressions), or a global physical CBO (requires more delivered-property and
+capacity evidence). Other algorithm/placement alternatives retain their strict
+review gate. Selection is query-local, bounded by the existing predicate/lineage
+and routing-bucket search, with no new shared state or wire/persistence change.
+Validate actual default lowering, unchanged legacy choice for missing evidence,
+reuse and capacity counterexamples, one-CN plan equality and real two-CN SQL
+results/traffic/elapsed time. Passing model tests alone is not delivery proof.
+
 ### First physical optimizer increment: read-only alternatives
 
 Use post-remap logical nodes and query-local, typed edge slots as the input to

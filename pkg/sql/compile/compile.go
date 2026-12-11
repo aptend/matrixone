@@ -6919,6 +6919,7 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 			node.Stats.HashmapStats.Shuffle = false
 			node.Stats.HashmapStats.ShuffleColIdx = -1
 		} else {
+			node = c.selectPhysicalJoin(node, left, right, probeScopes, buildScopes)
 			return c.compileShuffleJoinWithBuildLeft(node, left, right, probeScopes, buildScopes, false, windowTargets)
 		}
 	}

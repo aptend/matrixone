@@ -25,25 +25,12 @@ import (
 	routing "github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 )
 
-type rangeKeySideCost struct {
-	UsesRangeScenario bool
-	physical.RangeRoutingScenario
-}
-
-type equivalentKeyCost struct {
-	Condition                   int
-	Probe, Build                rangeKeySideCost
-	DenseRemote, DeclaredRemote physical.Quantity
-	RiskResidentPerOwner        physical.Quantity
-	AllRowsSingleBucket         physical.Quantity
-}
-
 // Selected is only an experiment proposal based on conditional work. It is
 // deliberately separate from AlternativeDecision's strict production gate.
 type equivalentShuffleReview struct {
 	Reference, Selected int
 	Reason              string
-	Keys                []equivalentKeyCost
+	Keys                []physical.EquivalentRangeKeyCost
 }
 
 func reviewEquivalentShuffleKeys(q *plan.Query, node *plan.Node, r joinBoundaryReview) equivalentShuffleReview {
@@ -62,7 +49,7 @@ func reviewEquivalentShuffleKeys(q *plan.Query, node *plan.Node, r joinBoundaryR
 		result.Reason = "invalid-owners-or-lanes"
 		return result
 	}
-	var reference equivalentKeyCost
+	var reference physical.EquivalentRangeKeyCost
 	for _, key := range r.RangeKeys {
 		if !key.Selected {
 			continue
@@ -162,13 +149,17 @@ func equivalentRangeKeyNode(q *plan.Query, node *plan.Node, key joinRangeKeyRevi
 // plan can be compiled again with different workers: never change its original
 // shuffle annotations or predicate orientation in place.
 func applyEquivalentShuffleTrial(q *plan.Query, node *plan.Node, r joinBoundaryReview) *plan.Node {
+	return applyEquivalentShuffleKey(q, node, r, r.EquivalentKeys.Selected)
+}
+
+func applyEquivalentShuffleKey(q *plan.Query, node *plan.Node, r joinBoundaryReview, selected int) *plan.Node {
 	d := r.EquivalentKeys
-	if r.SkipReason != "" || d.Reference == d.Selected || d.Selected < 0 || equivalentShuffleLegality(q, node) != "" ||
+	if r.SkipReason != "" || d.Reference == selected || selected < 0 || equivalentShuffleLegality(q, node) != "" ||
 		int(node.Stats.HashmapStats.ShuffleColIdx) != d.Reference {
 		return node
 	}
 	for _, key := range r.RangeKeys {
-		if key.Condition != d.Selected {
+		if key.Condition != selected {
 			continue
 		}
 		candidate := equivalentRangeKeyNode(q, node, key)
@@ -184,16 +175,16 @@ func applyEquivalentShuffleTrial(q *plan.Query, node *plan.Node, r joinBoundaryR
 	return node
 }
 
-func costEquivalentKey(stats *plan.Stats, key joinRangeKeyReview, r joinBoundaryReview) (equivalentKeyCost, bool) {
+func costEquivalentKey(stats *plan.Stats, key joinRangeKeyReview, r joinBoundaryReview) (physical.EquivalentRangeKeyCost, bool) {
 	owners, lanes := len(r.TargetOwners), r.Dop
 	buckets := owners * lanes
 	h := stats.GetHashmapStats()
 	signed, unsigned := routing.RangeBoundaries(types.T(key.Type), stats, buckets)
 	target, ok := integralKeyLayout(key.Type, h.ShuffleColMin, h.ShuffleColMax, buckets, signed, unsigned)
 	if !ok {
-		return equivalentKeyCost{}, false
+		return physical.EquivalentRangeKeyCost{}, false
 	}
-	work := equivalentKeyCost{Condition: key.Condition,
+	work := physical.EquivalentRangeKeyCost{Condition: key.Condition,
 		Probe: rangeKeySide(key.Probe, target, r.TargetOwners, lanes),
 		Build: rangeKeySide(key.Build, target, r.TargetOwners, lanes)}
 	work.DenseRemote = equivalentRemotePayload(r.Probe, r.Build, work, false)
@@ -211,7 +202,7 @@ func costEquivalentKey(stats *plan.Stats, key joinRangeKeyReview, r joinBoundary
 	return work, true
 }
 
-func equivalentRemotePayload(probe, build joinReviewInput, work equivalentKeyCost, declared bool) physical.Quantity {
+func equivalentRemotePayload(probe, build joinReviewInput, work physical.EquivalentRangeKeyCost, declared bool) physical.Quantity {
 	pw, bw := probe.DenseRowBytes, build.DenseRowBytes
 	if declared {
 		pw, bw = probe.DeclaredRowBytes, build.DeclaredRowBytes
@@ -227,9 +218,9 @@ func equivalentRemotePayload(probe, build joinReviewInput, work equivalentKeyCos
 	return physical.Known(v)
 }
 
-func rangeKeySide(source scanRangeAffinity, target physical.IntegralRangeLayout, owners []string, lanes int) rangeKeySideCost {
+func rangeKeySide(source scanRangeAffinity, target physical.IntegralRangeLayout, owners []string, lanes int) physical.RangeKeySideCost {
 	// Explicit unknown-distribution comparison scenario, not a proof.
-	result := rangeKeySideCost{RangeRoutingScenario: physical.RangeRoutingScenario{
+	result := physical.RangeKeySideCost{RangeRoutingScenario: physical.RangeRoutingScenario{
 		RemoteFraction: 1 - 1/float64(len(owners)), PeakBucketFraction: 1 / float64(len(owners)*lanes), PeakOwnerFraction: 1 / float64(len(owners)),
 	}}
 	if !source.Known || source.Nulls != 0 || !slices.Equal(source.Owners, owners) {

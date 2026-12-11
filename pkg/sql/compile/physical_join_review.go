@@ -72,19 +72,33 @@ type joinBoundaryReview struct {
 // and projected types are available. It does not change the existing plan or
 // claim a globally legal alternative until its consumers have been replanned.
 func (c *Compile) reviewJoinBoundary(node, left, right *plan.Node, probeScopes, buildScopes []*Scope) (joinBoundaryReview, error) {
+	r, workers, local := c.collectJoinBoundary(node, left, right, probeScopes, buildScopes)
+	if r.SkipReason != "" {
+		return r, nil
+	}
+	topology := physical.Topology{Workers: make(map[string]physical.WorkerResources), Groups: make(map[string]physical.CapacityGroup)}
+	for _, w := range workers {
+		group := "cpu:" + w.Id
+		topology.Groups[group] = physical.CapacityGroup{Unit: physical.CoreSeconds, Rate: physical.Known(float64(w.Mcpu))}
+		topology.Workers[w.Id] = physical.WorkerResources{CPU: []string{group}}
+	}
+	return reviewJoinCandidates(c.proc.Ctx, topology, r, local)
+}
+
+func (c *Compile) collectJoinBoundary(node, left, right *plan.Node, probeScopes, buildScopes []*Scope) (joinBoundaryReview, engine.Nodes, string) {
 	if node == nil || left == nil || right == nil || c.proc == nil {
-		return joinBoundaryReview{SkipReason: "missing-join-input"}, nil
+		return joinBoundaryReview{SkipReason: "missing-join-input"}, nil, ""
 	}
 	r := joinBoundaryReview{NodeID: node.NodeId}
 	if c.isPrepare || c.IsTpQuery() || len(c.cnList) < 2 {
 		r.SkipReason = "not-multi-cn-ap"
-		return r, nil
+		return r, nil, ""
 	}
 	h := node.GetStats().GetHashmapStats()
 	if node.JoinType != plan.Node_INNER || node.IsRightJoin || h == nil || !h.Shuffle ||
 		h.ShuffleMethod != plan.ShuffleMethod_Normal || h.ShuffleTypeForMultiCN != plan.ShuffleTypeForMultiCN_Simple || node.Stats.Dop <= 0 {
 		r.SkipReason = "not-normal-simple-inner-shuffle"
-		return r, nil
+		return r, nil, ""
 	}
 	// IsEquiJoin2 may orient an equality in place. The review must never
 	// change the live predicate list merely to ask if the broadcast can hash.
@@ -95,11 +109,11 @@ func (c *Compile) reviewJoinBoundary(node, left, right *plan.Node, probeScopes, 
 		c.joinNeedsLocalWindow(node, probeScopes, buildScopes) ||
 		scopesContainOperator(probeScopes, vm.MergeRecursive) || scopesContainOperator(buildScopes, vm.MergeRecursive) {
 		r.SkipReason = "not-ordinary-hash-inputs"
-		return r, nil
+		return r, nil, ""
 	}
 	if _, pinned := sinkScanDependencyNode(probeScopes, buildScopes); pinned {
 		r.SkipReason = "pinned-input"
-		return r, nil
+		return r, nil, ""
 	}
 	// Same workers as the query-worker stage decision; do not record another
 	// scheduler decision or infer a host/network topology from addresses.
@@ -109,27 +123,25 @@ func (c *Compile) reviewJoinBoundary(node, left, right *plan.Node, probeScopes, 
 	build, buildOK := reviewScopeOwners(buildScopes, workers)
 	if !probeOK || !buildOK || len(probe) < 2 || local.Id == "" {
 		r.SkipReason = "unproved-source-owners"
-		return r, nil
+		return r, nil, ""
 	}
 	ownerIDs := make([]string, 0, len(workers))
-	topology := physical.Topology{Workers: make(map[string]physical.WorkerResources), Groups: make(map[string]physical.CapacityGroup)}
+	seen := make(map[string]struct{}, len(workers))
 	for _, w := range workers {
 		if w.Id == "" || w.Mcpu <= 0 {
 			r.SkipReason = "unproved-worker-capacity"
-			return r, nil
+			return r, nil, ""
 		}
-		if _, exists := topology.Workers[w.Id]; exists {
+		if _, exists := seen[w.Id]; exists {
 			r.SkipReason = "duplicate-worker-identity"
-			return r, nil
+			return r, nil, ""
 		}
 		ownerIDs = append(ownerIDs, w.Id)
-		group := "cpu:" + w.Id
-		topology.Groups[group] = physical.CapacityGroup{Unit: physical.CoreSeconds, Rate: physical.Known(float64(w.Mcpu))}
-		topology.Workers[w.Id] = physical.WorkerResources{CPU: []string{group}}
+		seen[w.Id] = struct{}{}
 	}
-	if _, ok := topology.Workers[local.Id]; !ok {
+	if _, ok := seen[local.Id]; !ok {
 		r.SkipReason = "coordinator-outside-selected-workers"
-		return r, nil
+		return r, nil, ""
 	}
 	r.Probe, r.Build = reviewProjectedInput(left, probe), reviewProjectedInput(right, build)
 	r.TargetOwners, r.Dop = ownerIDs, int(node.Stats.Dop)
@@ -155,7 +167,31 @@ func (c *Compile) reviewJoinBoundary(node, left, right *plan.Node, probeScopes, 
 		r.CapacityScenarioRows = physical.Known(max(r.Build.Rows.Value, bound))
 	}
 	r.EquivalentKeys = reviewEquivalentShuffleKeys(c.pn.GetQuery(), node, r)
-	return reviewJoinCandidates(c.proc.Ctx, topology, r, local.Id)
+	return r, workers, local.Id
+}
+
+// selectPhysicalJoin is the normal physical decision boundary. The current
+// rule changes only the routing key within the chosen execution family.
+func (c *Compile) selectPhysicalJoin(node, left, right *plan.Node, probeScopes, buildScopes []*Scope) *plan.Node {
+	if c.execType != plan2.ExecTypeAP_MULTICN || len(c.cnList) < 2 || c.isPrepare || c.proc == nil ||
+		len(node.OnList) < 2 || node.GetStats().GetHashmapStats().GetShuffleType() != plan.ShuffleType_Range ||
+		equivalentShuffleLegality(c.pn.GetQuery(), node) != "" {
+		return node
+	}
+	r, _, _ := c.collectJoinBoundary(node, left, right, probeScopes, buildScopes)
+	if r.SkipReason != "" || len(r.EquivalentKeys.Keys) < 2 {
+		return node
+	}
+	cap, err := c.proc.ExecutionQueryCapHint()
+	if err != nil || cap == 0 {
+		return node
+	}
+	localCap := float64(cap)
+	if r.LocalQueryRemaining.Known {
+		localCap = min(localCap, r.LocalQueryRemaining.Value)
+	}
+	selected := physical.SelectEquivalentRangeKey(r.EquivalentKeys.Keys, physical.Known(localCap))
+	return applyEquivalentShuffleKey(c.pn.GetQuery(), node, r, selected)
 }
 
 func reviewScopeOwners(scopes []*Scope, workers engine.Nodes) ([]joinReviewOwner, bool) {

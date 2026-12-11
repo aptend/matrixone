@@ -468,6 +468,37 @@ configuration, also regenerate the shuffle-specific build-ready PASS
 dependency and any downstream distribution consumers; this dependency is
 not interchangeable with an optional selective runtime filter.
 
+### Equivalent shuffle keys and range affinity (r6, shadow input)
+
+Choosing Broadcast is not the only way to reduce cross-CN traffic. A hash
+join with multiple ordinary equality predicates can partition on any admitted
+equality key while retaining all predicates in the hash lookup. The current
+planner prefers proven reuse, then the first eligible condition; predicate
+order alone does not represent existing scan locality. Before altering the
+join algorithm, compare the admitted keys using the delivered input layout.
+
+The first read-only affinity input uses the finalized plan and actual child
+scopes, not the transient first shuffle-planning pass (a small Hybrid child
+can be disabled by the second pass). Trace a bare typed output column through
+projections, filters and probe-preserving non-shuffled INNER joins to an
+ordinary range scan. Require each output scope to retain that scan as its
+source and the actual scan `CNCNT`/`CNIDX` mapping to cover the selected
+join owners in order. A gather, missing/mismatched owner, computed key,
+shuffle, aggregate or unproved lineage supplies no affinity evidence.
+
+The affinity record identifies a candidate key and its source scans, their
+range metadata, and actual owner layout. No claim of zero remote bytes is
+made: object midpoint assignment, range boundaries, skew and NULL rows still
+matter. The reference is never replaced merely because both keys have range
+scans. Compare alternatives experimentally at the existing early shuffle-key
+selection owner, preserving hash predicates, RF dependencies and downstream
+reuse. A future consumer that changes the physical key must revalidate such
+reuse and its routing bounds. No persisted state, new read, protocol, public
+configuration, per-row work or normal execution change belongs to this
+shadow increment. Its cost is bounded by the number of equality predicates
+times lineage depth and source scopes; types and owner identity are checked
+at the compiler's actual projection boundary.
+
 ### First physical optimizer increment: read-only alternatives
 
 Use post-remap logical nodes and query-local, typed edge slots as the input to

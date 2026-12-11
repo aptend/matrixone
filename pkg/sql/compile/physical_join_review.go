@@ -61,6 +61,7 @@ type joinBoundaryReview struct {
 	LocalQueryRemaining   physical.Quantity
 	RuntimeFilterBuilds   int
 	ShuffleRuntimeFilters int
+	RangeKeys             []joinRangeKeyReview
 	Candidates            []joinReviewCandidate
 	Decision              physical.AlternativeDecision
 }
@@ -131,6 +132,7 @@ func (c *Compile) reviewJoinBoundary(node, left, right *plan.Node, probeScopes, 
 	}
 	r.Probe, r.Build = reviewProjectedInput(left, probe), reviewProjectedInput(right, build)
 	r.TargetOwners, r.Dop = ownerIDs, int(node.Stats.Dop)
+	r.RangeKeys = reviewJoinRangeKeys(c.pn.GetQuery(), node, left, right, probeScopes, buildScopes, workers)
 	r.BuildCollector = local.Id
 	if c.IsSingleScope(buildScopes) {
 		r.BuildCollector = build[0].Worker

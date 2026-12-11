@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	moerr "github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -174,7 +175,6 @@ func (shuffle *Shuffle) callSynchronous(proc *process.Process) (vm.CallResult, e
 
 	getFull := shuffle.ctr.shufflePool.getAnyFullBatch
 	getLast := shuffle.ctr.shufflePool.getAnyStoppedBatch
-	wait := func() { shuffle.ctr.shufflePool.waitAnyBatchOrEnd(proc) }
 
 	for {
 		result := vm.NewCallResult()
@@ -189,7 +189,7 @@ func (shuffle *Shuffle) callSynchronous(proc *process.Process) (vm.CallResult, e
 		}
 
 		if shuffle.ctr.pendingBat != nil {
-			done, spaceWaiter, err := shuffle.flushPending(proc)
+			done, spaceWaiter, err := shuffle.resumePending(proc)
 			if err != nil {
 				return vm.CancelResult, err
 			}
@@ -205,12 +205,15 @@ func (shuffle *Shuffle) callSynchronous(proc *process.Process) (vm.CallResult, e
 				result.Batch = tmpBat
 				return result, nil
 			}
+			started := time.Now()
 			select {
 			case <-spaceWaiter:
 			case <-shuffle.ctr.shufflePool.endingWaiter:
 			case <-proc.Ctx.Done():
+				shuffle.ctr.outputWaitTime += time.Since(started)
 				return vm.CancelResult, nil
 			}
+			shuffle.ctr.outputWaitTime += time.Since(started)
 			continue
 		}
 
@@ -229,7 +232,9 @@ func (shuffle *Shuffle) callSynchronous(proc *process.Process) (vm.CallResult, e
 		}
 
 		if shuffle.ctr.ending {
-			wait()
+			started := time.Now()
+			shuffle.ctr.shufflePool.waitAnyBatchOrEnd(proc)
+			shuffle.ctr.inputWaitTime += time.Since(started)
 			result.Batch = batch.EmptyBatch
 			return result, nil
 		}
@@ -251,15 +256,7 @@ func (shuffle *Shuffle) callSynchronous(proc *process.Process) (vm.CallResult, e
 		} else if bat.Last() {
 			return result, nil
 		} else if !bat.IsEmpty() {
-			if len(shuffle.ShuffleKeyColumns) > 0 {
-				bat, err = shuffle.shuffleCompleteKey(bat, proc)
-			} else if shuffle.ctr.exprExec != nil {
-				bat, err = shuffle.evalAndShuffle(bat, proc)
-			} else if shuffle.ShuffleType == int32(plan.ShuffleType_Hash) {
-				bat, err = hashShuffle(shuffle, bat, proc)
-			} else if shuffle.ShuffleType == int32(plan.ShuffleType_Range) {
-				bat, err = rangeShuffle(shuffle, bat, proc)
-			}
+			bat, err = shuffle.routeBatch(bat, proc)
 			if err != nil {
 				return result, err
 			}
@@ -296,17 +293,22 @@ func (shuffle *Shuffle) callLocal(proc *process.Process) (vm.CallResult, error) 
 			return vm.CancelResult, nil
 		}
 
+		started := time.Now()
 		select {
 		case handoff := <-shuffle.ctr.directBatches:
+			shuffle.ctr.inputWaitTime += time.Since(started)
 			shuffle.ctr.directAck = handoff.ack
 			return shuffle.returnLocalBatch(proc, handoff.bat, false)
 		case <-shuffle.ctr.shufflePool.batchWaiters[shuffle.CurrentShuffleIdx]:
 		case <-shuffle.ctr.shufflePool.endingWaiters[shuffle.CurrentShuffleIdx]:
 		case <-shuffle.ctr.consumerDone:
+			shuffle.ctr.inputWaitTime += time.Since(started)
 			return vm.CancelResult, nil
 		case <-proc.Ctx.Done():
+			shuffle.ctr.inputWaitTime += time.Since(started)
 			return vm.CancelResult, context.Cause(proc.Ctx)
 		}
+		shuffle.ctr.inputWaitTime += time.Since(started)
 	}
 }
 
@@ -366,19 +368,23 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 
 	for {
 		if shuffle.ctr.pendingBat != nil {
-			done, waiter, err := shuffle.flushPending(proc)
+			done, waiter, err := shuffle.resumePending(proc)
 			if err != nil {
 				shuffle.failLocalProducer(proc, err)
 				return
 			}
 			if !done {
+				started := time.Now()
 				select {
 				case <-waiter:
 				case <-shuffle.ctr.shufflePool.endingWaiter:
+					shuffle.ctr.outputWaitTime += time.Since(started)
 					return
 				case <-proc.Ctx.Done():
+					shuffle.ctr.outputWaitTime += time.Since(started)
 					return
 				}
+				shuffle.ctr.outputWaitTime += time.Since(started)
 				continue
 			}
 		}
@@ -406,13 +412,7 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 			continue
 		}
 
-		if shuffle.ctr.exprExec != nil {
-			bat, err = shuffle.evalAndShuffle(bat, proc)
-		} else if shuffle.ShuffleType == int32(plan.ShuffleType_Hash) {
-			bat, err = hashShuffle(shuffle, bat, proc)
-		} else if shuffle.ShuffleType == int32(plan.ShuffleType_Range) {
-			bat, err = rangeShuffle(shuffle, bat, proc)
-		}
+		bat, err = shuffle.routeBatch(bat, proc)
 		if err != nil {
 			shuffle.failLocalProducer(proc, err)
 			return
@@ -426,6 +426,8 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 func (shuffle *Shuffle) sendDirectBatch(proc *process.Process, bat *batch.Batch) bool {
 	ack := make(chan struct{})
 	handoff := directHandoff{bat: bat, ack: ack}
+	started := time.Now()
+	defer func() { shuffle.ctr.outputWaitTime += time.Since(started) }()
 	select {
 	case shuffle.ctr.directBatches <- handoff:
 	case <-shuffle.ctr.consumerDone:
@@ -446,6 +448,35 @@ func (shuffle *Shuffle) sendDirectBatch(proc *process.Process, bat *batch.Batch)
 	case <-proc.Ctx.Done():
 		return false
 	}
+}
+
+// Routing timers belong to the caller performing the work (the producer for
+// a fixed-bucket shuffle), not to the consumer's Call interval.
+func (shuffle *Shuffle) routeBatch(bat *batch.Batch, proc *process.Process) (*batch.Batch, error) {
+	started := time.Now()
+	defer func() { shuffle.ctr.routeTime += time.Since(started) }()
+	if len(shuffle.ShuffleKeyColumns) > 0 {
+		return shuffle.shuffleCompleteKey(bat, proc)
+	}
+	if shuffle.ctr.exprExec != nil {
+		return shuffle.evalAndShuffle(bat, proc)
+	}
+	switch shuffle.ShuffleType {
+	case int32(plan.ShuffleType_Hash):
+		return hashShuffle(shuffle, bat, proc)
+	case int32(plan.ShuffleType_Range):
+		return rangeShuffle(shuffle, bat, proc)
+	default:
+		return bat, nil
+	}
+}
+
+// Initial pool writes are part of routeBatch. Only retries are measured here,
+// so the same work is not counted twice.
+func (shuffle *Shuffle) resumePending(proc *process.Process) (bool, <-chan struct{}, error) {
+	started := time.Now()
+	defer func() { shuffle.ctr.routeTime += time.Since(started) }()
+	return shuffle.flushPending(proc)
 }
 
 func (shuffle *Shuffle) failLocalProducer(proc *process.Process, err error) {

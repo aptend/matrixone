@@ -40,7 +40,8 @@ const (
 )
 
 type container struct {
-	sp *pSpool.PipelineSpool
+	sp          *pSpool.PipelineSpool
+	observation exchangeObservation
 
 	server *colexec.Server
 
@@ -245,6 +246,9 @@ func publishTerminalSignalsToLocalRegs(proc *process.Process, localRegs []*proce
 }
 
 func (dispatch *Dispatch) Reset(proc *process.Process, pipelineFailed bool, err error) {
+	if dispatch.ctr != nil && dispatch.OpAnalyzer != nil {
+		dispatch.ctr.observation.publish(dispatch.OpAnalyzer.GetOpStats())
+	}
 	terminalSignal := process.BuildCleanupSignal(pipelineFailed, err)
 	terminalErr := terminalSignal.TerminalErr()
 	if dispatch.MaterializedSource != nil {

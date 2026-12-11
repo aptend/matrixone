@@ -16,6 +16,8 @@ package connector
 
 import (
 	"bytes"
+	"time"
+
 	"github.com/matrixorigin/matrixone/pkg/container/pSpool"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -48,7 +50,10 @@ func (connector *Connector) Prepare(proc *process.Process) error {
 }
 
 func (connector *Connector) Call(proc *process.Process) (vm.CallResult, error) {
-	if !process.WaitPipelineSignalCapacity(proc.Ctx, connector.Reg) {
+	started := time.Now()
+	ready := process.WaitPipelineSignalCapacity(proc.Ctx, connector.Reg)
+	connector.ctr.capacityWaitTime += time.Since(started)
+	if !ready {
 		return vm.CancelResult, nil
 	}
 
@@ -69,6 +74,8 @@ func (connector *Connector) Call(proc *process.Process) (vm.CallResult, error) {
 	}
 
 	var queryDone bool
+	started = time.Now()
+	defer func() { connector.ctr.enqueueTime += time.Since(started) }()
 	queryDone, err = connector.ctr.sp.SendBatch(proc.Ctx, 0, result.Batch, nil)
 	if queryDone || err != nil {
 		return result, err

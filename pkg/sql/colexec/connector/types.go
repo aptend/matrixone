@@ -15,6 +15,8 @@
 package connector
 
 import (
+	"time"
+
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/pSpool"
@@ -35,7 +37,9 @@ type Connector struct {
 }
 
 type container struct {
-	sp *pSpool.PipelineSpool
+	sp               *pSpool.PipelineSpool
+	capacityWaitTime time.Duration
+	enqueueTime      time.Duration
 }
 
 func (connector *Connector) GetOperatorBase() *vm.OperatorBase {
@@ -146,6 +150,13 @@ func (connector *Connector) Release() {
 }
 
 func (connector *Connector) Reset(proc *process.Process, pipelineFailed bool, err error) {
+	if connector.OpAnalyzer != nil {
+		stats := connector.OpAnalyzer.GetOpStats()
+		stats.AddExtraStat("ExchangeOutputCapacityWaitNanos", connector.ctr.capacityWaitTime.Nanoseconds())
+		stats.AddExtraStat("ExchangeLocalEnqueueNanos", connector.ctr.enqueueTime.Nanoseconds())
+	}
+	connector.ctr.capacityWaitTime = 0
+	connector.ctr.enqueueTime = 0
 	terminalSignal := process.BuildCleanupSignal(pipelineFailed, err)
 	terminalErr := terminalSignal.TerminalErr()
 	effective, published := connector.publishTerminalWithLog(proc, terminalSignal)

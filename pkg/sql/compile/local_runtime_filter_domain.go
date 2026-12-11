@@ -47,11 +47,18 @@ type localDomainBuild struct {
 
 func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 	if c.isPrepare || c.IsTpQuery() || len(q.LocalRuntimeFilterDomains) == 0 ||
-		len(c.cnList) != 1 || c.cnList[0].Addr != c.addr || c.proc == nil || c.proc.GetMessageBoard() == nil {
+		c.proc == nil || c.proc.GetMessageBoard() == nil {
 		return
 	}
 	domains := plan2.ValidLocalRuntimeFilterDomains(q)
 	if len(domains) == 0 {
+		return
+	}
+	if len(c.cnList) > 1 {
+		c.bindDistributedJoinDomains(q, roots, domains)
+		return
+	}
+	if len(c.cnList) != 1 || c.cnList[0].Addr != c.addr {
 		return
 	}
 	scans := make(map[int32][]localDomainScan)

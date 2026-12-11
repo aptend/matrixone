@@ -875,6 +875,17 @@ message SessionLoggerInfo {
   LogLevel log_level = 4;
 }
 
+// An optional join domain whose complete build and scan both execute in
+// this fragment. Only routing and sizing metadata cross the wire.
+message LocalJoinDomain {
+  int32 build_node = 1;
+  int32 scan_node = 2;
+  string column = 3;
+  int32 key_type = 4;
+  int64 estimated_rows = 5;
+  double probe_ndv = 6;
+}
+
 message Pipeline {
   option (gogoproto.goproto_stringer) = false;
   enum PipelineType {
@@ -903,6 +914,7 @@ message Pipeline {
   // Per receiver, preserve the single-producer ordered-stream contract across
   // RemoteRun. Empty means the legacy unordered default.
   repeated bool ordered_stream = 15;
+  repeated LocalJoinDomain local_join_domains = 16;
 }
 
 message WrapNode {

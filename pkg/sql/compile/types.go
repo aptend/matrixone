@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	icebergapi "github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
@@ -258,6 +259,9 @@ type Scope struct {
 	buildFailed bool
 
 	RemoteReceivRegInfos []RemoteReceivRegInfo
+	// Describes optional join domains owned entirely by this remote fragment.
+	// Live LocalDomain pointers are never sent over the wire.
+	localJoinDomains []*pipeline.LocalJoinDomain
 }
 
 // ipAddrMatch returns true if the scope should run on the local CN. Historically
@@ -460,10 +464,10 @@ type Compile struct {
 	// runtime-filter producers which were actually visited by compilePlanScope.
 	// It is statement-local and excludes physically pruned subtrees.
 	compiledLocalRuntimeFilterNodes []int32
-	// Non-owning, compileQuery-generation evidence for optional deep filters.
-	deepRuntimeFilterTags           map[int32]bool
-	completeDeepRuntimeFilterBuilds map[vm.Operator]bool
-	localRuntimeDomains             []*runtimefilter.LocalDomain
+	// Non-owning, compileQuery-generation evidence for complete broadcast
+	// publishers of optional runtime filters and join domains.
+	completeBroadcastBuilds map[vm.Operator]bool
+	localRuntimeDomains     []*runtimefilter.LocalDomain
 
 	needLockMeta bool
 	needBlock    bool

@@ -1484,19 +1484,13 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	c.compiledLocalRuntimeFilterNodes = nil
 	deepTags, deepLogicalSafe := plan2.DeepOrdinaryRuntimeFilterTags(qry)
 	hiveTags := plan2.HivePartitionRuntimeFilterTags(qry)
-	trackedTags := append(append([]int32(nil), deepTags...), hiveTags...)
-	c.deepRuntimeFilterTags = nil
-	c.completeDeepRuntimeFilterBuilds = nil
-	if len(trackedTags) > 0 {
-		c.deepRuntimeFilterTags = make(map[int32]bool, len(trackedTags))
-		for _, tag := range trackedTags {
-			c.deepRuntimeFilterTags[tag] = true
-		}
+	c.completeBroadcastBuilds = nil
+	if len(deepTags) > 0 || len(hiveTags) > 0 || len(qry.LocalRuntimeFilterDomains) > 0 {
+		c.completeBroadcastBuilds = make(map[vm.Operator]bool)
 	}
 	defer func() {
 		c.compiledLocalRuntimeFilterNodes = nil
-		c.deepRuntimeFilterTags = nil
-		c.completeDeepRuntimeFilterBuilds = nil
+		c.completeBroadcastBuilds = nil
 	}()
 
 	start := time.Now()
@@ -1573,7 +1567,7 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	if err = validateSequenceScopePlacement(hasSequence, toEngineNode(c.currentCNWorker()), steps); err != nil {
 		return nil, err
 	}
-	if err = validateLocalRuntimeFilterTopology(qry, c.compiledLocalRuntimeFilterNodes, steps); err != nil {
+	if err = c.validateLocalRuntimeFilterTopology(qry, steps); err != nil {
 		return nil, err
 	}
 	c.validateDeepRuntimeFilterTopology(deepTags, deepLogicalSafe, steps)
@@ -7783,7 +7777,7 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 			hb.LocalDedupSpill = true
 			hb.SpillThreshold = node.SpillMem
 		}
-		buildScopes[0].setRootOperator(c.noteCompleteBroadcastRuntimeFilterBuild(build))
+		buildScopes[0].setRootOperator(c.noteCompleteBroadcastBuild(build))
 		rs[0].PreScopes = append(rs[0].PreScopes, buildScopes[0])
 		return rs
 	}
@@ -7833,7 +7827,7 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 			c.hasMergeOp = true
 			mergeOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 			bs.setRootOperator(mergeOp)
-			bs.setRootOperator(c.noteCompleteBroadcastRuntimeFilterBuild(constructJoinBuildOperator(
+			bs.setRootOperator(c.noteCompleteBroadcastBuild(constructJoinBuildOperator(
 				c, tmp[0].RootOp, probeWorkers, node.RuntimeFilterBuildList)))
 			tmp[0].PreScopes = append(tmp[0].PreScopes, bs)
 			buildOpScopes = append(buildOpScopes, bs)
@@ -7857,7 +7851,7 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 		c.hasMergeOp = true
 		mergeOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		bs.setRootOperator(mergeOp)
-		bs.setRootOperator(c.noteCompleteBroadcastRuntimeFilterBuild(constructJoinBuildOperator(
+		bs.setRootOperator(c.noteCompleteBroadcastBuild(constructJoinBuildOperator(
 			c, rs[i].RootOp, int32(rs[i].NodeInfo.Mcpu), node.RuntimeFilterBuildList)))
 		rs[i].PreScopes = append(rs[i].PreScopes, bs)
 		buildOpScopes = append(buildOpScopes, bs)
@@ -7926,7 +7920,7 @@ func (c *Compile) compileSharedBroadcastJoin(node *plan.Node, probes []*Scope, s
 		mergeOp := merge.NewArgument()
 		mergeOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		build.setRootOperator(mergeOp)
-		build.setRootOperator(c.noteCompleteBroadcastRuntimeFilterBuild(constructJoinBuildOperator(c, group[0].RootOp, 0, node.RuntimeFilterBuildList)))
+		build.setRootOperator(c.noteCompleteBroadcastBuild(constructJoinBuildOperator(c, group[0].RootOp, 0, node.RuntimeFilterBuildList)))
 		pending.builds = append(pending.builds, build)
 	}
 	// Dispatch is wired now, while the probe still owns the join-node analysis.

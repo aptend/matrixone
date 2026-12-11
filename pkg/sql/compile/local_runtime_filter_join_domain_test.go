@@ -15,6 +15,7 @@
 package compile
 
 import (
+	"context"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -22,7 +23,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/message"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -156,4 +162,119 @@ func TestJoinBuildDomainFittingRows(t *testing.T) {
 // The planner predicts which scan-sourced domains switch themselves off.
 func TestScanDomainMaxPassAgrees(t *testing.T) {
 	require.Equal(t, runtimefilter.ScanDomainMaxPass, plan2.ScanDomainMaxPass)
+}
+
+// The compiler has already independently proved the logical domain. This
+// covers the internal physical ownership contract and actual wire roundtrip.
+func TestDistributedJoinDomainFragmentOwnership(t *testing.T) {
+	typ := plan.Type{Id: int32(types.T_int64)}
+	node := &plan.Node{NodeId: 0, NodeType: plan.Node_TABLE_SCAN,
+		TableDef: &plan.TableDef{Cols: []*plan.ColDef{{Name: "key", Typ: typ}}}}
+	q := &plan.Query{Nodes: []*plan.Node{node, {}, {NodeType: plan.Node_JOIN, Children: []int32{0, 1},
+		Stats: &plan.Stats{HashmapStats: &plan.HashMapStats{HashmapSize: 12}}}}}
+	d := &plan.LocalRuntimeFilterDomain{SourceScanNodeId: 2, KeyType: typ.Id,
+		Targets: []*plan.LocalRuntimeFilterTarget{{ScanNodeId: 0, ColumnName: "key", ProbeNdv: 1000}}}
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"complete fragment pairs", true},
+		{"missing remote build", false},
+		{"separate remote fragment", false},
+		{"duplicate remote build", false},
+		{"incomplete broadcast proof", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := newPlanTestProcess(t)
+			defer proc.Free()
+			proc.SetMessageBoard(message.NewMessageBoard())
+			closeDomains := func(c *Compile) {
+				for _, domain := range c.localRuntimeDomains {
+					domain.Close()
+				}
+			}
+			c := &Compile{addr: "local:6001", proc: proc, execType: plan2.ExecTypeAP_MULTICN,
+				cnList:                  engine.Nodes{{Addr: "local:6001", Mcpu: 2}, {Addr: "peer:6001", Mcpu: 2}},
+				completeBroadcastBuilds: make(map[vm.Operator]bool)}
+			defer closeDomains(c)
+			makeBuild := func(cn engine.Node) *Scope {
+				cn.Mcpu = 1
+				build := hashbuild.NewArgument()
+				t.Cleanup(build.Release)
+				build.NeedHashMap, build.Conditions = true, []*plan.Expr{plan2.GetColExpr(typ, 0, 0)}
+				build.SetIdx(2)
+				c.noteCompleteBroadcastBuild(build)
+				return &Scope{Magic: Remote, NodeInfo: cn, Proc: proc.NewNoContextChildProc(0), RootOp: build}
+			}
+			makePair := func(cn engine.Node) *Scope {
+				scan := table_scan.NewArgument().WithTypes([]plan.Type{typ})
+				t.Cleanup(scan.Release)
+				scan.SetIdx(0)
+				return &Scope{Magic: Remote, NodeInfo: cn, Proc: proc.NewNoContextChildProc(0), RootOp: scan,
+					DataSource: &Source{node: node}, PreScopes: []*Scope{makeBuild(cn)}}
+			}
+			local, remote := makePair(c.cnList[0]), makePair(c.cnList[1])
+			roots := []*Scope{local, remote}
+			switch tc.name {
+			case "missing remote build":
+				remote.PreScopes = nil
+			case "separate remote fragment":
+				roots = append(roots, remote.PreScopes[0])
+				remote.PreScopes = nil
+			case "duplicate remote build":
+				remote.PreScopes = append(remote.PreScopes, makeBuild(c.cnList[1]))
+			case "incomplete broadcast proof":
+				delete(c.completeBroadcastBuilds, remote.PreScopes[0].RootOp)
+			}
+			c.bindDistributedJoinDomains(q, roots, []*plan.LocalRuntimeFilterDomain{d})
+			if !tc.want {
+				require.Empty(t, c.localRuntimeDomains)
+				require.Empty(t, remote.localJoinDomains)
+				return
+			}
+			require.Len(t, c.localRuntimeDomains, 1)
+			require.Same(t, c.localRuntimeDomains[0], local.RootOp.(*table_scan.TableScan).LocalDomainProbes[0].Domain)
+			require.Empty(t, remote.RootOp.(*table_scan.TableScan).LocalDomainProbes)
+			require.Len(t, remote.localJoinDomains, 1)
+			data, err := encodeScope(remote)
+			require.NoError(t, err)
+			peerProc := newPlanTestProcess(t)
+			defer peerProc.Free()
+			peerProc.SetMessageBoard(message.NewMessageBoard())
+			budget := process.MustNewExecutionResourceBudget(1<<20, 1<<20)
+			generation, err := budget.OpenGeneration(1)
+			require.NoError(t, err)
+			defer generation.Close()
+			require.NoError(t, peerProc.SetExecutionResourceBudgetForTesting(generation))
+			peer := &Compile{addr: remote.NodeInfo.Addr, proc: peerProc}
+			decoded, err := decodeScope(data, peerProc, true, newStubEngine())
+			require.NoError(t, err)
+			defer decoded.release()
+			defer closeDomains(peer)
+			peer.bindRemoteJoinDomains(decoded)
+			require.Len(t, peer.localRuntimeDomains, 1)
+			require.NotSame(t, c.localRuntimeDomains[0], peer.localRuntimeDomains[0])
+			require.Same(t, peer.localRuntimeDomains[0], decoded.RootOp.(*table_scan.TableScan).LocalDomainProbes[0].Domain)
+			require.Same(t, peer.localRuntimeDomains[0], decoded.PreScopes[0].RootOp.(*hashbuild.HashBuild).LocalDomain)
+			require.Empty(t, decoded.localJoinDomains)
+			// Decoded sibling processes must share the fragment resource
+			// generation, not the coordinator or another RPC's budget.
+			domain := peer.localRuntimeDomains[0]
+			require.NoError(t, domain.PrepareProbe(decoded.Proc))
+			source, err := domain.Begin(decoded.PreScopes[0].Proc, 0, 1)
+			require.NoError(t, err)
+			require.Positive(t, generation.Snapshot().Used)
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			_, _, err = domain.Wait(ctx)
+			require.ErrorIs(t, err, context.Canceled)
+			source.Complete(true)
+			filter, empty, err := domain.Wait(context.Background())
+			require.NoError(t, err)
+			require.Nil(t, filter)
+			require.False(t, empty)
+			domain.Close()
+			require.Zero(t, generation.Snapshot().Used)
+		})
+	}
 }

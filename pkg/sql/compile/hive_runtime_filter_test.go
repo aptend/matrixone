@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/external"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
+	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/stretchr/testify/require"
@@ -27,7 +28,7 @@ import (
 
 func TestHiveRuntimeFilterCompleteLocalBuild(t *testing.T) {
 	const tag int32 = 7
-	c := &Compile{proc: newPlanTestProcess(t), addr: "local:6001", deepRuntimeFilterTags: map[int32]bool{tag: true}}
+	c := &Compile{proc: newPlanTestProcess(t), addr: "local:6001", completeBroadcastBuilds: make(map[vm.Operator]bool)}
 	c.proc.SetMessageBoard(message.NewMessageBoard())
 	cn := engine.Node{Addr: c.addr, Mcpu: 1}
 	build, b := makeRuntimeFilterProducerScope(tag, cn)
@@ -49,8 +50,8 @@ func TestHiveRuntimeFilterCompleteLocalBuild(t *testing.T) {
 		build,
 		peerBuild,
 	}
-	c.noteCompleteBroadcastRuntimeFilterBuild(pb)
-	c.noteCompleteBroadcastRuntimeFilterBuild(b)
+	c.noteCompleteBroadcastBuild(pb)
+	c.noteCompleteBroadcastBuild(b)
 	c.enableLocalHiveRuntimeFilters([]int32{tag}, readers)
 	require.True(t, local.HiveRuntimeEnabled)
 	require.False(t, remote.HiveRuntimeEnabled)
@@ -74,13 +75,13 @@ func TestHiveRuntimeFilterDormantProducers(t *testing.T) {
 		{"scalar", func(s *plan.RuntimeFilterSpec) { s.ScalarPredicate = true }, tag, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := &Compile{proc: newPlanTestProcess(t), addr: "local:6001", deepRuntimeFilterTags: map[int32]bool{tag: true}}
+			c := &Compile{proc: newPlanTestProcess(t), addr: "local:6001", completeBroadcastBuilds: make(map[vm.Operator]bool)}
 			c.proc.SetMessageBoard(message.NewMessageBoard())
 			build, b := makeRuntimeFilterProducerScope(tag, engine.Node{Addr: c.addr, Mcpu: 1})
 			defer b.Release()
 			tc.edit(b.RuntimeFilterSpec)
 			build.Proc = c.proc.NewNoContextChildProc(0)
-			c.noteCompleteBroadcastRuntimeFilterBuild(b)
+			c.noteCompleteBroadcastBuild(b)
 			c.enableLocalHiveRuntimeFilters([]int32{tc.requested}, []*Scope{build})
 			require.Equal(t, tc.removed, b.RuntimeFilterSpec == nil)
 			require.Zero(t, b.OptionalRuntimeFilterMaxKeyBytes)

@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -85,6 +86,73 @@ func TestDeepRuntimeFilterPhysicalAdmission(t *testing.T) {
 			c.validateDeepRuntimeFilterTopology([]int32{tag}, true, []*Scope{consumer})
 			require.Empty(t, collectRuntimeFilterTopology([]*Scope{consumer}, []int32{tag}).consumers[tag])
 			require.Nil(t, build.RuntimeFilterSpec)
+		})
+	}
+}
+
+func TestDeepRuntimeFilterDistributedAdmission(t *testing.T) {
+	const tag int32 = 7
+	for _, tc := range []struct {
+		name string
+		keep bool
+	}{
+		{name: "complete publisher on each CN", keep: true},
+		{name: "missing remote publisher"},
+		{name: "duplicate remote publisher"},
+		{name: "remote reentry to coordinator"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local := engine.Node{Id: "local", Addr: "local:6001", Mcpu: 1}
+			remote := engine.Node{Id: "remote", Addr: "remote:6001", Mcpu: 1}
+			c := &Compile{proc: newPlanTestProcess(t), addr: local.Addr,
+				execType: plan2.ExecTypeAP_MULTICN, cnList: engine.Nodes{local, remote},
+				deepRuntimeFilterTags: map[int32]bool{tag: true}}
+			c.proc.SetMessageBoard(message.NewMessageBoard())
+			roots := make([]*Scope, 0, len(c.cnList))
+			builds := make([]*hashbuild.HashBuild, 0, len(c.cnList))
+			addProducer := func(consumer *Scope, cn engine.Node) *hashbuild.HashBuild {
+				producer, build := makeRuntimeFilterProducerScope(tag, cn)
+				t.Cleanup(build.Release)
+				producer.Magic = Remote
+				producer.Proc = c.proc.NewNoContextChildProc(0)
+				consumer.PreScopes = append(consumer.PreScopes, producer)
+				c.noteCompleteBroadcastRuntimeFilterBuild(build)
+				builds = append(builds, build)
+				return build
+			}
+			for _, cn := range c.cnList {
+				consumer := makeRuntimeFilterConsumerScope(tag, cn)
+				consumer.Magic = Remote
+				consumer.Proc = c.proc.NewNoContextChildProc(0)
+				roots = append(roots, consumer)
+				addProducer(consumer, cn)
+			}
+			switch tc.name {
+			case "missing remote publisher":
+				builds[1].RuntimeFilterSpec = nil
+			case "duplicate remote publisher":
+				addProducer(roots[1], remote)
+			case "remote reentry to coordinator":
+				roots[1].PreScopes = append(roots[1].PreScopes, &Scope{
+					Magic: Remote, NodeInfo: local, Proc: c.proc.NewNoContextChildProc(0),
+				})
+			}
+			c.validateDeepRuntimeFilterTopology([]int32{tag}, true, roots)
+			for _, consumer := range roots {
+				if tc.keep {
+					require.Len(t, consumer.DataSource.RuntimeFilterSpecs, 1)
+				} else {
+					require.Empty(t, consumer.DataSource.RuntimeFilterSpecs)
+					require.Empty(t, consumer.DataSource.node.RuntimeFilterProbeList)
+				}
+			}
+			for _, build := range builds {
+				if tc.keep {
+					require.NotNil(t, build.RuntimeFilterSpec)
+				} else {
+					require.Nil(t, build.RuntimeFilterSpec)
+				}
+			}
 		})
 	}
 }

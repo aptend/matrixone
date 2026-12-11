@@ -16,6 +16,7 @@ package compile
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 )
 
@@ -39,34 +40,89 @@ func (c *Compile) validateDeepRuntimeFilterTopology(tags []int32, logicalSafe bo
 	}
 	topology := collectRuntimeFilterTopology(roots, tags)
 	safe := logicalSafe && !c.IsTpQuery() && len(c.dependentSourceScopes) == 0 && c.proc != nil && c.proc.GetMessageBoard() != nil
-	visited := make(map[*Scope]bool)
-	var walk func(*Scope)
-	walk = func(scope *Scope) {
-		if scope == nil || visited[scope] {
+	// The coordinator has its own message board. Eager RemoteRun fragments on
+	// another CN share the statement's remote execution generation and board.
+	// A nested inter-CN hop (including back to the coordinator) is not proved
+	// to share the board of an independently scheduled publisher.
+	remoteAllowed := c.execType == plan2.ExecTypeAP_MULTICN && !c.isPrepare && c.addr != ""
+	workers := make(map[string]bool, len(c.cnList))
+	for _, worker := range c.cnList {
+		workers[worker.Addr] = true
+	}
+	visited := make(map[*Scope]string)
+	hasRemote := false
+	var walk func(*Scope, string)
+	walk = func(scope *Scope, owner string) {
+		if scope == nil || !safe {
 			return
 		}
-		visited[scope] = true
+		addr := scope.NodeInfo.Addr
+		if addr == "" && owner != c.addr {
+			safe = false
+			return
+		}
+		if addr != "" && addr != owner {
+			if !remoteAllowed || owner != c.addr || scope.Magic != Remote || !workers[addr] {
+				safe = false
+				return
+			}
+			owner = addr
+			hasRemote = true
+		}
+		if previous, ok := visited[scope]; ok {
+			safe = safe && previous == owner
+			return
+		}
+		visited[scope] = owner
 		if scope.IsRemote || scope.LazyPreScopes || len(scope.lazyRemoteFragmentCounts) != 0 ||
 			(scope.Magic != Normal && scope.Magic != Merge && scope.Magic != Remote) ||
 			(scope.Magic == Normal && len(scope.PreScopes) != 0) ||
-			(scope.NodeInfo.Addr != "" && scope.NodeInfo.Addr != c.addr) ||
-			(scope.Magic == Remote && scope.NodeInfo.Addr != c.addr) ||
+			(scope.Magic == Remote && scope.NodeInfo.Addr != owner) ||
 			scope.Proc == nil || scope.Proc.GetMessageBoard() != c.proc.GetMessageBoard() {
 			safe = false
+			return
 		}
 		for _, child := range scope.PreScopes {
-			walk(child)
+			walk(child, owner)
 		}
 	}
 	if safe {
 		for _, root := range roots {
-			walk(root)
+			walk(root, c.addr)
 		}
 	}
 	for _, tag := range tags {
-		admitted := safe && len(topology.producers[tag]) == 1 && len(topology.consumers[tag]) > 0
-		if admitted {
-			producer := topology.producers[tag][0]
+		producers, consumers := topology.producers[tag], topology.consumers[tag]
+		admitted := safe && len(producers) > 0 && len(consumers) > 0
+		if admitted && hasRemote {
+			// Compare actual board domains, not merely logical worker IDs.
+			publishers := make(map[string]bool, len(producers))
+			for _, producer := range producers {
+				owner := visited[producer]
+				if _, duplicate := publishers[owner]; duplicate {
+					admitted = false
+					break
+				}
+				publishers[owner] = false
+			}
+			for _, consumer := range consumers {
+				owner := visited[consumer]
+				if _, exists := publishers[owner]; !exists {
+					admitted = false
+					break
+				}
+				publishers[owner] = true
+			}
+			for _, matched := range publishers {
+				admitted = admitted && matched
+			}
+		} else {
+			admitted = admitted && len(producers) == 1
+		}
+		for _, producer := range producers {
+			if !admitted {
+				break
+			}
 			complete := false
 			if producer.NodeInfo.Mcpu == 1 {
 				_ = vm.HandleAllOp(producer.RootOp, func(_ vm.Operator, op vm.Operator) error {

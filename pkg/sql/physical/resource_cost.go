@@ -76,6 +76,12 @@ type WorkerWork struct {
 type ExchangeWork struct {
 	Route Route
 	Bytes Quantity
+	// SenderGroup is an optional candidate-specific sender capacity group in
+	// Topology.Groups. All remote hops sharing one serial sender use the
+	// same group, while the real route groups still charge the shared link.
+	// Supply a group with an unknown rate when the sender restriction is
+	// modeled but uncalibrated; empty means no separate sender constraint.
+	SenderGroup string
 }
 
 // A region groups streaming/overlappable work. After names only genuine
@@ -202,7 +208,15 @@ func EstimateResourceBound(ctx context.Context, topology Topology, regions []Reg
 					markUnknown("worker " + id)
 				}
 			}
-			if err := charge(label, Bytes, exchange.Bytes, topology.Routes[exchange.Route]); err != nil {
+			groups := topology.Routes[exchange.Route]
+			if exchange.SenderGroup != "" {
+				if len(groups) == 0 && exchange.Bytes.Known && exchange.Bytes.Value > 0 {
+					// A known sender limit does not prove a network path.
+					markUnknown(label + " path")
+				}
+				groups = append(append([]string(nil), groups...), exchange.SenderGroup)
+			}
+			if err := charge(label, Bytes, exchange.Bytes, groups); err != nil {
 				return ResourceBound{}, err
 			}
 		}

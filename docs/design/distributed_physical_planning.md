@@ -317,6 +317,67 @@ increment is the bounded read-only continuation of r2; the larger feature
 design remains draft, and production physical selection still requires
 property/legality and calibration closure.
 
+### Decision boundary and executable counterfactuals (r4)
+
+A smaller network estimate or resource floor is not sufficient evidence for
+replacing a plan. In particular, a broadcast build can duplicate CPU and
+memory, change runtime filters, and lose a delivered partitioning. Keep the
+following contracts independent in the query-local decision record:
+
+1. **Legality:** the compiler/property owner certifies the candidate with the
+   relevant downstream requirements. A false verdict carries its reason and
+   no resource estimate is used to override it. Preserve a legal legacy
+   candidate as the reference. Do not change a compiled join's shuffle flag
+   after downstream reuse or runtime-filter planning without revalidating the
+   affected properties; the experiment below changes the strategy at the
+   ordinary planner owner before those decisions.
+2. **Capacity:** each owner supplies a planning peak-memory envelope and its
+   available budget. Missing evidence or a peak exceeding available capacity
+   prevents selecting the alternative. This is a feasibility screen, not an
+   admission reservation or an assertion that sampled statistics bound actual
+   memory. Distributed builds must account for all concurrent allocations,
+   replicas and the relevant spill capability, not just the payload size.
+   The supplied per-owner allowances must already respect any shared host
+   memory constraint rather than giving each CN the same full host budget.
+3. **Cost:** use the shared-resource lower bound already computed from the
+   candidate's regions. A complete calibrated elapsed upper estimate, under
+   the same modeled inputs and topology, is optional and distinct from the
+   floor. It must cover the residuals (startup, queueing, skew, local work and
+   dependencies); a lower bound with a heuristic multiplier is not sufficient
+   evidence for that contract. A missing required input remains unknown.
+4. **Choice:** initially retain legacy unless a legal, capacity-feasible
+   alternative has a complete modeled floor and a calibrated upper estimate
+   strictly below the legacy's complete modeled floor. Compare qualifying
+   alternatives by upper estimate, retain input order on equal estimates.
+   Expose reasons for not choosing; do not invent a threshold or silently
+   discard uncertainty. This deliberately conservative rule is the first
+   review kernel, not a claim of optimal search or a public execution switch.
+
+An exchange also has a candidate-specific sender lane capacity, distinct from
+its host/NIC/link capacity. Bind a directed exchange work item to an explicit
+sender capacity group when that restriction is modeled, retaining an unknown
+rate until calibrated. Multiple
+routes issued by one sender charge the same group; different senders may
+charge independent groups while sharing the same physical link. Charge a
+group at most once per hop, retain unknown network paths even when a sender
+rate is known, and do not infer sender rates from nominal network bandwidth
+or inclusive wait timers. The sender capacity is a plan restriction under the
+supplied rate model, not a new hardware resource or memory reservation.
+
+Use at most four candidates including the reference. No plan mutation, RPC,
+runtime reservation, cross-query state or prepared-plan retention in this
+increment. A real counterfactual uses the same binary, data, analyzed
+statistics and worker set; select one alternative before downstream flags
+are finalized, verify both resulting plans, compare complete SQL results,
+and alternate runs while measuring CPU, exchange bytes, memory and wall time.
+Actual elapsed time is an independent validation oracle, not an optimizer
+input. Until calibration and property proofs are complete, the executable
+counterfactual remains private lab-only code. The retained production kernel
+must not select based on actual cardinalities or measured execution time of
+that query. This is the bounded, read-only continuation requested for
+executable validation and decision structure; production integration remains
+the next reviewed design boundary.
+
 ### First physical optimizer increment: read-only alternatives
 
 Use post-remap logical nodes and query-local, typed edge slots as the input to

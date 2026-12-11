@@ -86,7 +86,7 @@ func TestResourceBoundSharedReadAndExchangePath(t *testing.T) {
 	topology.Workers["a"] = worker
 	topology.Routes[Route{"a", "b"}] = []string{"wire", "wire"}
 	bound := estimate(t, topology, Region{ID: 0, Workers: []WorkerWork{workerWork("a", 0, 80)},
-		Exchanges: []ExchangeWork{{Route{"a", "b"}, Known(30)}, {Route{"b", "a"}, Known(10)}}})
+		Exchanges: []ExchangeWork{transfer("a", "b", 30), transfer("b", "a", 10)}})
 	require.EqualValues(t, 120, bound.Groups["wire"].Work)
 	require.EqualValues(t, 30, bound.FloorSeconds)
 }
@@ -115,7 +115,7 @@ func TestResourceBoundUnknownAndInvalidInputs(t *testing.T) {
 	delete(topology.Routes, Route{"b", "a"})
 	bound := estimate(t, topology, Region{ID: 0,
 		Workers:   []WorkerWork{workerWork("a", 140, 80), {Worker: "b", CPUSeconds: Known(0)}},
-		Exchanges: []ExchangeWork{{Route{"b", "a"}, Known(20)}}})
+		Exchanges: []ExchangeWork{transfer("b", "a", 20)}})
 	require.EqualValues(t, 10, bound.FloorSeconds, "known components remain visible")
 	require.EqualValues(t, 80, bound.Groups["disk"].Work)
 	require.False(t, bound.Groups["disk"].Seconds.Known)
@@ -143,7 +143,7 @@ func TestResourceBoundUsesPhysicalTopologyForAlternativeReview(t *testing.T) {
 	local := []Region{{ID: 0, Workers: []WorkerWork{workerWork("a", 140, 160)}}}
 	distributed := []Region{
 		{ID: 0, Workers: []WorkerWork{workerWork("a", 70, 80), workerWork("b", 70, 80)}},
-		{ID: 1, After: []int{0}, Exchanges: []ExchangeWork{{Route{"a", "b"}, Known(20)}}},
+		{ID: 1, After: []int{0}, Exchanges: []ExchangeWork{transfer("a", "b", 20)}},
 	}
 	// A known blocking exchange after the scan costs five seconds. There is
 	// no theoretical scan speedup on a shared disk to pay for that exchange.
@@ -186,4 +186,37 @@ func TestResourceBoundSeparatesStageLanesFromHostCapacity(t *testing.T) {
 	serial.MaxCPULanes = -1
 	_, err := EstimateResourceBound(context.Background(), topology, []Region{{ID: 0, Workers: []WorkerWork{serial}}})
 	require.Error(t, err)
+}
+
+func TestResourceBoundSeparatesSenderFromSharedLink(t *testing.T) {
+	topology := twoWorkerTopology()
+	topology.Workers["c"] = WorkerResources{}
+	topology.Groups["sender-a"] = CapacityGroup{Bytes, Known(1)}
+	topology.Groups["sender-a2"] = CapacityGroup{Bytes, Known(1)}
+	topology.Routes[Route{"a", "c"}] = []string{"wire"}
+	// One sender serves two directions sequentially, even though each hop
+	// uses a faster shared link. A repeated group membership is charged once.
+	topology.Routes[Route{"a", "b"}] = []string{"wire", "sender-a"}
+	x := transfer("a", "b", 20)
+	y := transfer("a", "c", 20)
+	x.SenderGroup, y.SenderGroup = "sender-a", "sender-a"
+	r := Region{ID: 0, Exchanges: []ExchangeWork{x, y}}
+	bound := estimate(t, topology, r)
+	require.EqualValues(t, 40, bound.Groups["sender-a"].Work)
+	require.EqualValues(t, 10, bound.Groups["wire"].Seconds.Value)
+	require.EqualValues(t, 40, bound.FloorSeconds)
+
+	// The same wire still carries 40 bytes when two independent senders
+	// replace the serial sender. Only the candidate's sender limit changes.
+	r.Exchanges[1].SenderGroup = "sender-a2"
+	require.EqualValues(t, 20, estimate(t, topology, r).FloorSeconds)
+
+	// A sender rate does not prove the corresponding physical link path.
+	delete(topology.Routes, Route{"a", "c"})
+	bound = estimate(t, topology, r)
+	require.Equal(t, []string{"a->c path"}, bound.Unknown)
+	require.EqualValues(t, 20, bound.Groups["sender-a2"].Seconds.Value)
+	topology.Groups["sender-a2"] = CapacityGroup{Unit: Bytes}
+	bound = estimate(t, topology, r)
+	require.Equal(t, []string{"a->c path", "capacity sender-a2"}, bound.Unknown)
 }

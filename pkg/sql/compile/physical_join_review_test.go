@@ -1,0 +1,125 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package compile
+
+import (
+	"context"
+	"testing"
+
+	"github.com/golang/mock/gomock"
+	"github.com/stretchr/testify/require"
+
+	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	mock_lock "github.com/matrixorigin/matrixone/pkg/frontend/test/mock_lock"
+	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/physical"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+)
+
+func TestReviewProjectedInputUsesMaterializedSlots(t *testing.T) {
+	node := &plan.Node{NodeId: 10, Stats: &plan.Stats{Outcnt: 100, Rowsize: 10000},
+		ProjectList: []*plan.Expr{
+			{Typ: plan.Type{Id: int32(types.T_int64), NotNullable: true}},
+			{Typ: plan.Type{Id: int32(types.T_varchar), Width: 20}},
+		}}
+	got := reviewProjectedInput(node, nil)
+	require.Equal(t, physical.Known(100), got.Rows)
+	require.Equal(t, physical.Known(8+types.VarlenaSize), got.DenseRowBytes)
+	require.Equal(t, physical.Known(8+types.VarlenaSize+80+1), got.DeclaredRowBytes)
+	// A missing/unsupported declaration cannot become a guessed exact width.
+	node.ProjectList[1].Typ.Width = 0
+	got = reviewProjectedInput(node, nil)
+	require.False(t, got.DeclaredRowBytes.Known)
+	require.False(t, got.DenseRowBytes.Known)
+	node.Stats = plan2.DefaultStats()
+	require.False(t, reviewProjectedInput(node, nil).Rows.Known)
+}
+
+func TestReviewScopeOwnersPreservesPhysicalIdentity(t *testing.T) {
+	workers := engine.Nodes{{Id: "a", Addr: "a:1", Mcpu: 14}, {Id: "b", Addr: "b:1", Mcpu: 14}}
+	scopes := []*Scope{
+		{NodeInfo: engine.Node{Id: "b", Addr: "b:1", Mcpu: 1}, RootOp: colexec.NewMockOperator()},
+		{NodeInfo: engine.Node{Id: "a", Addr: "a:1", Mcpu: 4}, RootOp: colexec.NewMockOperator()},
+		{NodeInfo: engine.Node{Id: "b", Addr: "b:1", Mcpu: 3}, RootOp: colexec.NewMockOperator()},
+	}
+	owners, ok := reviewScopeOwners(scopes, workers)
+	require.True(t, ok)
+	require.Equal(t, []joinReviewOwner{{"a", 4}, {"b", 4}}, owners)
+	// A scope with a nonselected owner never extends the scheduled set.
+	scopes[0].NodeInfo = engine.Node{Id: "c", Addr: "c:1", Mcpu: 1}
+	_, ok = reviewScopeOwners(scopes, workers)
+	require.False(t, ok)
+}
+
+func TestReviewJoinCandidatesKeepsRiskAndExpectedWorkSeparate(t *testing.T) {
+	owners := []joinReviewOwner{{"a", 1}, {"b", 14}}
+	r := joinBoundaryReview{NodeID: 2, TargetOwners: []string{"a", "b"}, Dop: 2, BuildCollector: "a",
+		Probe:                joinReviewInput{Rows: physical.Known(200), DenseRowBytes: physical.Known(10), DeclaredRowBytes: physical.Known(10), Owners: owners},
+		Build:                joinReviewInput{Rows: physical.Known(20), DenseRowBytes: physical.Known(10), DeclaredRowBytes: physical.Known(100), Owners: owners},
+		CapacityScenarioRows: physical.Known(100)}
+	topology := physical.Topology{Workers: map[string]physical.WorkerResources{"a": {}, "b": {}}}
+	got, err := reviewJoinCandidates(context.Background(), topology, r, "a")
+	require.NoError(t, err)
+	require.Len(t, got.Candidates, 3)
+	sh, bc := got.Candidates[0], got.Candidates[1]
+	// The source lane counts 1 and 14 do not imply a 1:14 row split.
+	require.Equal(t, physical.Known(1100), sh.DenseTraffic.Uniform)
+	require.Equal(t, physical.Known(0), sh.DenseTraffic.Minimum)
+	require.Equal(t, physical.Known(2200), sh.DenseTraffic.Maximum)
+	require.Equal(t, physical.Known(300), bc.DenseTraffic.Uniform)
+	require.Equal(t, physical.Known(200), bc.DenseTraffic.Minimum)
+	require.Equal(t, physical.Known(400), bc.DenseTraffic.Maximum)
+	require.Equal(t, 2, sh.BuildsPerOwner)
+	require.Equal(t, 1, bc.BuildsPerOwner)
+	require.Equal(t, physical.Known(2*(500+float64(hashtable.EstimateStringHashMapSize(5)))), sh.BuildResidentPerOwner)
+	require.Equal(t, physical.Known(2000+float64(hashtable.EstimateStringHashMapSize(20))), bc.BuildResidentPerOwner)
+	require.Equal(t, physical.Known(10000+float64(hashtable.EstimateStringHashMapSize(100))), bc.RiskResidentPerOwner)
+	require.Equal(t, "shuffle", got.Decision.Selected)
+	require.Equal(t, physical.ReviewIllegal, got.Decision.Reviews[1].Reason)
+	require.NotEmpty(t, got.Decision.Reviews[0].Bound.Unknown)
+}
+
+func TestReviewJoinBoundaryDoesNotMutateCompilerInputs(t *testing.T) {
+	workers := engine.Nodes{{Id: "a", Addr: "a:1", Mcpu: 4}, {Id: "b", Addr: "b:1", Mcpu: 4}}
+	c := newCompileForShuffleJoinTest(t, workers)
+	c.execType = plan2.ExecTypeAP_MULTICN
+	lock := mock_lock.NewMockLockService(gomock.NewController(t))
+	lock.EXPECT().GetConfig().Return(lockservice.Config{ServiceID: "a"}).AnyTimes()
+	c.proc.Base.LockService = lock
+	left := &plan.Node{NodeId: 0, Stats: &plan.Stats{Outcnt: 200}, ProjectList: []*plan.Expr{{Typ: plan.Type{Id: int32(types.T_int64)}}}}
+	right := &plan.Node{NodeId: 1, Stats: &plan.Stats{Outcnt: 20}, ProjectList: []*plan.Expr{{Typ: plan.Type{Id: int32(types.T_int64)}}}}
+	node := newShuffleJoinTestNode(2)
+	node.NodeId, node.Children = 2, []int32{0, 1}
+	node.Stats.HashmapStats.ShuffleMethod = plan.ShuffleMethod_Normal
+	args := node.OnList[0].GetF().Args
+	args[0], args[1] = args[1], args[0] // The ordinary hash check reorients this.
+	c.pn = &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{Nodes: []*plan.Node{left, right, node}}}}
+	probe := []*Scope{{NodeInfo: workers[0], RootOp: colexec.NewMockOperator()}, {NodeInfo: workers[1], RootOp: colexec.NewMockOperator()}}
+	build := []*Scope{{NodeInfo: workers[0], RootOp: colexec.NewMockOperator()}, {NodeInfo: workers[1], RootOp: colexec.NewMockOperator()}}
+	before := c.proc.ExecutionResourceSnapshot()
+	got, err := c.reviewJoinBoundary(node, left, right, probe, build)
+	require.NoError(t, err)
+	require.Empty(t, got.SkipReason)
+	require.Equal(t, []string{"a", "b"}, got.TargetOwners)
+	require.Equal(t, "a", got.BuildCollector)
+	require.Equal(t, "shuffle", got.Decision.Selected)
+	require.EqualValues(t, 1, node.OnList[0].GetF().Args[0].GetCol().RelPos)
+	require.True(t, node.Stats.HashmapStats.Shuffle)
+	require.Equal(t, before, c.proc.ExecutionResourceSnapshot())
+}

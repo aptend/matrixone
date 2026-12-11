@@ -378,6 +378,96 @@ that query. This is the bounded, read-only continuation requested for
 executable validation and decision structure; production integration remains
 the next reviewed design boundary.
 
+### Real compiler inputs and bounded exchange comparison (r5)
+
+The preceding ABBA establishes a real benefit of an alternative but cannot
+use its executed rows as a planning input. Observe the existing inner-hash
+join boundary after child scopes and projected slots are constructed, before
+the join mutates those scopes. This increment is a read-only adapter to the
+shadow kernel; enable observation only in the private compile inventory.
+
+* Use `ProjectList` types after remap. Estimate dense vector cell bytes per
+  row (the cell representation underlying `Vector.Size`, excluding varlen
+  area and serialization overhead) and declared retained row width via
+  `MaterializedDeclaredRowSize`. Keep both conditional payload estimates;
+  neither is a measured wire width or a real memory upper bound. Do not
+  interpret intermediate `Stats.Rowsize` or whole-table scan width as
+  projected data. Unknown/default stats, invalid widths and overflow are
+  unknown; estimated zero is not proof of an empty relation.
+* Resolve the actual source scope owners against the selected CN snapshot.
+  Sum their physical lanes for diagnostics, not for inferring row fractions.
+  Reuse the ordinary compiler's owner identity and its gather collector
+  rule (`newMergeScope` uses the current CN). Do not infer independent host,
+  disk, NIC or remote memory capacity from CN identity. The local existing
+  query budget snapshot, if present, is a hint only; observation must not
+  open a resource generation or acquire capacity.
+* For a fixed total estimated payload with unknown source fractions, derive
+  the min/max remote work from possible source/target owners, including both
+  gather and replication hops. A missing repartition fraction means its
+  distribution is unknown, not 50%. Separately replay equal owner/target
+  fractions as an explicitly labeled uniform scenario using the same
+  `EstimateJoinExchange` accounting. The envelope is conditional on the
+  supplied projected volume, not a statistical confidence interval or an
+  upper bound on serialized bytes. For a known fixed routing map, preserve
+  its fractions. Unknown bytes propagate except where zero movement is
+  structurally proved.
+* Surface a build resident *component projection* (retained declared rows
+  plus the existing worst-key-width `EstimateStringHashMapSize` cell
+  estimate) using estimated rows. Reuse the existing residual-inequality
+  prefilter risk estimate when applicable. For uniform shuffle, account for
+  each bucket's cell allocation, and for broadcast, one complete shared
+  build per probe CN. This projection excludes other live data, skew,
+  descriptors, auxiliary selection memory, spill and row-estimate error;
+  it must not be substituted for the complete `MemoryEnvelope` required
+  to select a production candidate.
+* Restrict the first adapter to normal, simple multi-CN shuffled INNER
+  hash joins whose inputs have ordinary scheduled owners, no pinned/recursive
+  or local Window dependency, and positive DOP. Any excluded shape keeps
+  the legacy decision with its reason. Gather and broadcast are conditional
+  join-local configurations until downstream property and runtime-filter
+  replanning is proved; report the cost scenarios but mark them ineligible
+  for production selection. The shadow review consumes real inputs and
+  preserves the legal reference when capacity, cost or legality is incomplete.
+
+There is no query- or benchmark-specific rule, added public explain field,
+background task, protocol, or change to the normal `compileJoin` path in
+this increment. The private observer calls the adapter and records it for
+every captured join; its temporary hook/export is not in the product tree.
+Work is bounded by the join's slots, scope trees, selected owners and at
+most three candidates. Validation: typed width and owner-attribution
+counterexamples, unknown distribution and known zero movement, complete
+build replicas and risk projection, and an actual 1T compile inventory with
+the prior Q24/Q65 observations as an independent oracle. This scoped shadow
+adapter is the approved direction of the continuation; the production
+property/selection integration remains a distinct design review boundary.
+
+The uniform scenario is useful for finding alternatives to measure, not for
+selecting them. An independent measured counterexample has both inputs
+range-scanned on the join key (one through a key-preserving broadcast join).
+Its repartition largely routes within the originating CN even though the
+uniform scenario predicts a large cross-CN transfer. Broadcast duplicates
+the build and increases observed work and elapsed time. This is a real
+distribution difference, not a row-width calibration error.
+
+The next cost input is delivered range locality. Derive scan owners from
+the actual `CNCNT`/`CNIDX` mapping and the scan routing convention; derive
+join owners from the exact execution bucket mapping and typed boundaries.
+Preserve key lineage through projections, filters and proven local joins.
+`ObjectRangeBucket` chooses an owner using a sort-key zone-map midpoint,
+not a guarantee that every row belongs to that owner's interval. Matching
+sort-key names or the `Range` flag therefore cannot prove a zero exchange.
+Only count an object as wholly local when its complete key bounds (and
+NULL handling) fit the target owner's routing interval; treat overlapping,
+appendable, unproved or unavailable objects separately. Range expansion is
+currently deferred to reader construction, so an observation before that
+point must not treat unavailable object bounds as a known byte fraction.
+Reuse metadata already available to the scan/statistics path and preserve
+the uncertainty envelope when coverage is incomplete. Do not introduce a
+second scan merely to optimize a join. Before choosing a different join
+configuration, also regenerate the shuffle-specific build-ready PASS
+dependency and any downstream distribution consumers; this dependency is
+not interchangeable with an optional selective runtime filter.
+
 ### First physical optimizer increment: read-only alternatives
 
 Use post-remap logical nodes and query-local, typed edge slots as the input to

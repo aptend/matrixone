@@ -264,6 +264,59 @@ will report estimates separately from observations; no coefficient will be
 tuned against query identifiers or a single benchmark. Calibrate bandwidth,
 startup and CPU on component measurements and matched actual stage metrics.
 
+### Join exchange work: bounded shadow increment (r3)
+
+`compileBuildSideForBroadcastJoin` first gathers the build scopes into one
+source, then dispatches their complete stream to the builds on the probe
+owners. This means the simple `(CNs-1)*build_bytes` model is incomplete when
+build fragments originate on several CNs. Compare network work at an explicit
+join boundary, with the upstream placement unchanged:
+
+* Gather: move each input fragment to the chosen single join owner.
+* Broadcast: retain probe owners; gather disjoint build fragments at the
+  explicitly supplied collector, then copy the complete build once to each
+  distinct probe owner. Charge both hops, including when the collector is
+  outside the target set. Same-owner delivery is not network traffic.
+* Repartition: both inputs use supplied source-to-target byte fractions. A
+  missing source distribution means unknown, not uniform or zero. A uniform
+  scenario is an explicit caller assumption. A source with certified already
+  compatible complete buckets may supply identity routing; the cost kernel
+  does not establish such a proof from keys, estimates or owner addresses.
+
+The inputs are query-local estimates of disjoint payload by worker; the
+outputs are directed `ExchangeWork` and delivered payload by owner for each
+side. Delivered build bytes expose replication pressure, not a hash-table
+memory upper bound or a runtime admission grant. The caller supplies only
+candidate placements whose semantics/capabilities are legal; this increment
+validates topology membership, uniqueness, conservation of repartitioned
+bytes, numeric values and candidate shape, not SQL join semantics. Missing
+evidence propagates; known zero can cross a missing route without adding work.
+No new production selector, property proof, scan reassignment or execution
+protocol. A one-owner gather at this boundary is not equivalent to re-planning
+the whole query as a one-CN scan.
+
+Use the existing `EstimateResourceBound` for network demand under the same
+capacity topology as CPU/read work. It combines the work of both hops on
+shared links without assuming they are fully blocking or fully independent.
+Local copy, serializer CPU, build CPU/memory, skew within a CN, startup and
+upstream changes are further costs, not free just because the wire estimate
+is small. The current observation uses submitted payload bytes and decoded
+batch sizes as distinct evidence, never the latter as exact wire bytes. The
+replay may use measured batch width and explicit equal-share routing to
+illustrate sensitivity, but cannot validate a pre-execution estimator using
+its own actual cardinalities. Do not pick a plan on that basis.
+
+The pure kernel owns no mutable cross-query state. Work and memory are
+bounded by the supplied worker sets and directed routes (broadcast/repartition
+at most source-count times target-count; no search across child combinations).
+Context cancellation stops the estimate. Validation uses small independent
+counterexamples for broadcast gathering/replication, nonuniform routing,
+missing/invalid quantities, and the shared-link cost; replay real Q65/Q24
+sender observations with explicit source and side attribution. This r3
+increment is the bounded read-only continuation of r2; the larger feature
+design remains draft, and production physical selection still requires
+property/legality and calibration closure.
+
 ### First physical optimizer increment: read-only alternatives
 
 Use post-remap logical nodes and query-local, typed edge slots as the input to
@@ -298,7 +351,9 @@ that the larger search pays for itself.
 Costs are reported as components with input confidence, not one unexplained
 score. A simple two-CN example: for unpartitioned inputs of estimated sizes
 `L` and `R`, symmetric repartition has an approximate remote payload
-`(L+R)/2`, while broadcasting the build has `R`. This is only a traffic model;
+`(L+R)/2`, while directly replicating build fragments has `R`. MO's current
+gather-then-broadcast path also charges the gather described in r3. These are
+only traffic models;
 memory admission, actual owners, reuse, skew, startup and sender saturation may
 reverse the choice. A missing reliable output width produces an unknown byte
 estimate. In particular, `Stats.Rowsize=100` is often a fallback for
@@ -309,8 +364,8 @@ width, not as an exact wire size) and report uncertainty. Use the existing
 hint; it is not a grant and must not replace admission. For a residual
 inequality, preserve the separation already present in
 `residualInequalityBuildCapacityBound`: expected build output is a cost input,
-prefilter output is a conservative capacity input. Use the existing runtime `NetworkIO`
-analyzer and RPC byte counters to calibrate on real runs. The first shadow
+prefilter output is a conservative capacity input. Use sender-local payload
+observations and RPC byte counters to calibrate on real runs. The first shadow
 pass never changes execution and therefore can be evaluated without choosing
 a speculative cost constant. It must match existing reuse decisions when the
 proof is complete and expose the missing property when they disagree.

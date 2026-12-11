@@ -40,6 +40,7 @@ type scanRangeAffinity struct {
 type joinRangeKeyReview struct {
 	Condition int
 	Selected  bool
+	Type      int32
 	NDV       physical.Quantity
 	Probe     scanRangeAffinity
 	Build     scanRangeAffinity
@@ -73,7 +74,7 @@ func reviewJoinRangeKeys(q *plan.Query, join, left, right *plan.Node, probe, bui
 			ndv = physical.Known(cond.Ndv)
 		}
 		keys = append(keys, joinRangeKeyReview{
-			Condition: i, Selected: int(join.Stats.HashmapStats.ShuffleColIdx) == i, NDV: ndv,
+			Condition: i, Selected: int(join.Stats.HashmapStats.ShuffleColIdx) == i, Type: a.Typ.Id, NDV: ndv,
 			Probe: reviewScanRangeAffinity(q, left, a.GetCol().ColPos, a.Typ.Id, probe, workers),
 			Build: reviewScanRangeAffinity(q, right, b.GetCol().ColPos, b.Typ.Id, build, workers),
 		})

@@ -62,6 +62,7 @@ type joinBoundaryReview struct {
 	RuntimeFilterBuilds   int
 	ShuffleRuntimeFilters int
 	RangeKeys             []joinRangeKeyReview
+	EquivalentKeys        equivalentShuffleReview
 	Candidates            []joinReviewCandidate
 	Decision              physical.AlternativeDecision
 }
@@ -153,6 +154,7 @@ func (c *Compile) reviewJoinBoundary(node, left, right *plan.Node, probeScopes, 
 		r.Build.Rows.Known && finiteReviewValue(bound) {
 		r.CapacityScenarioRows = physical.Known(max(r.Build.Rows.Value, bound))
 	}
+	r.EquivalentKeys = reviewEquivalentShuffleKeys(c.pn.GetQuery(), node, r)
 	return reviewJoinCandidates(c.proc.Ctx, topology, r, local.Id)
 }
 

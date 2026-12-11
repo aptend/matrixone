@@ -499,6 +499,71 @@ shadow increment. Its cost is bounded by the number of equality predicates
 times lineage depth and source scopes; types and owner identity are checked
 at the compiler's actual projection boundary.
 
+### Executable equivalent-key comparison (r7, private validation)
+
+Use the finalized child scopes and real query-worker order. Form a candidate
+range shuffle by applying the probe scan's existing range metadata to another
+bare, same-type integer equality. Preserve all ON predicates, join algorithm,
+number of owners, DOP, receiver count and the existing shuffle-ready RF pair.
+Reuse the planner's existing per-key eligibility check. Do not change the
+logical plan object: a compile-local node/statistics copy is the source for
+both shuffle arguments, hash build and probe. Reject a candidate if any direct
+consumer can reuse the original layout, if the join is not a normal simple
+INNER hash join, or if the actual inputs have pinned/local-only dependencies.
+Single-CN, TP, prepared, expression keys and unknown placement keep the
+reference. This restriction avoids changing the retry's logical state or
+requiring a new property invalidation protocol.
+
+Calculate an explicit **uniform integral key-domain scenario**, distinct from
+uniform source-owner traffic. Normalize signed/unsigned values to ordered
+integer intervals. Use the existing range routing helper's typed histogram
+cuts or its exact min/max integer step, and group consecutive target buckets
+by owner (the actual execution mapping). Given source domain and source cuts,
+intersect each source owner's key interval with its target interval to compute
+local fraction; charge the complement as remote, including differing cut
+positions. Also estimate the largest target bucket and owner fraction on the
+same domain. These are conditional key-value fractions, not observed row
+shares: object midpoint assignment, filters, hot keys, duplicated rows, stale
+stats and NULLs can invalidate the uniform scenario. If usable exact routing
+metadata is missing, keep locality unknown and separately retain the existing
+equal-owner transfer scenario. Do not convert unknown into a zero exchange.
+
+Use the projected dense and declared payloads of both inputs and choose a
+private trial only if both scenarios reduce total transfer. Preserve the
+legacy key on ties or incomplete input, and reject a scenario that places
+an entire input in one bucket. Report the expected resident component
+per bucket/owner and the same total-row risk case; do not treat them as a peak
+memory bound or assume a remote CN grant. The unchanged real admission/spill
+paths and per-CN experiment guard remain authoritative. Alternative key
+choices are evaluated only in the private compiler validation consumer until
+the wider evidence and risk review is complete. The strict production
+alternative selector still requires complete resource/capacity evidence;
+this trial does not relax that contract.
+
+Compared with a new broadcast decision, this retains the existing RF dependency
+and number of builds; compared with a logical predicate-order rule, it has the
+actual owner topology and leaves the one-CN plan unchanged. No added data IO,
+runtime operator, protocol, global state or public setting. Work is bounded by
+the number of eligible predicates and routing buckets. Validate the arithmetic
+against actual bucket routing, missing/misaligned layouts, skewed domain,
+overflow and reuse controls. Compile the complete TPC-DS inventory; exercise
+the automatically selected alternatives and unchanged controls on the same
+two-CN instance, with result hashes, elapsed time, CPU, network and memory.
+Keep one-CN TPC-H plan replay unchanged. This phase is a private executable
+experiment, not approval for default production selection.
+
+The executable comparison validates the two-sided range opportunity, including
+the same result, unchanged build count and reduced wire payload, but also
+finds one-sided alternatives which reduce almost all measured cross-CN traffic
+without reducing elapsed time. Consequently the conditional transfer estimate
+must remain a work input, not a substitute for the resource/critical-path
+decision. Keep one-sided unknown distributions out of default selection;
+the remaining cost gap needs delivered shuffle-output properties, per-stage
+blocking/overlap and calibrated sender/IO capacities. Do not turn measured
+success or failure of a named query into an admission threshold. The normal
+compile path is unchanged by this trial; only the private consumer can apply
+the compile-local node copy.
+
 ### First physical optimizer increment: read-only alternatives
 
 Use post-remap logical nodes and query-local, typed edge slots as the input to

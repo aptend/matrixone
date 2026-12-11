@@ -22,15 +22,12 @@ import (
 
 // Called only after compileBuildSideForBroadcastJoin has made its input
 // complete. A lone HashBuild elsewhere is not evidence of complete keys.
-func (c *Compile) noteCompleteBroadcastRuntimeFilterBuild(op vm.Operator) vm.Operator {
+func (c *Compile) noteCompleteBroadcastBuild(op vm.Operator) vm.Operator {
 	build, ok := op.(*hashbuild.HashBuild)
-	if !ok || build.RuntimeFilterSpec == nil || !c.deepRuntimeFilterTags[build.RuntimeFilterSpec.Tag] {
+	if !ok || build.IsShuffle || c.completeBroadcastBuilds == nil {
 		return op
 	}
-	if c.completeDeepRuntimeFilterBuilds == nil {
-		c.completeDeepRuntimeFilterBuilds = make(map[vm.Operator]bool)
-	}
-	c.completeDeepRuntimeFilterBuilds[op] = true
+	c.completeBroadcastBuilds[op] = true
 	return op
 }
 
@@ -127,7 +124,7 @@ func (c *Compile) validateDeepRuntimeFilterTopology(tags []int32, logicalSafe bo
 			if producer.NodeInfo.Mcpu == 1 {
 				_ = vm.HandleAllOp(producer.RootOp, func(_ vm.Operator, op vm.Operator) error {
 					if build, ok := op.(*hashbuild.HashBuild); ok && build.RuntimeFilterSpec != nil &&
-						build.RuntimeFilterSpec.Tag == tag && !build.IsShuffle && c.completeDeepRuntimeFilterBuilds[op] {
+						build.RuntimeFilterSpec.Tag == tag && !build.IsShuffle && c.completeBroadcastBuilds[op] {
 						complete = true
 					}
 					return nil

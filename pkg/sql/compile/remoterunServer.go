@@ -656,6 +656,7 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 		if runErr != nil {
 			return runErr
 		}
+		decoded := s
 		if !receiver.needNotReply {
 			s = appendWriteBackOperator(runCompile, s)
 		}
@@ -673,6 +674,7 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 		}
 
 		runCompile.scopes = []*Scope{s}
+		runCompile.bindRemoteJoinDomains(decoded)
 		// r17 run-scoped ownership barrier (issue #25590 round-52
 		// review): a run whose decoded scopes admit adoption must
 		// sequence its names' release behind the recording side's

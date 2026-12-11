@@ -343,6 +343,7 @@ func generatePipeline(s *Scope, ctx *scopeContext, ctxId int32) (*pipeline.Pipel
 		// encode and decode cost is too large for it.
 		// only encode the first one.
 		p.Qry = s.Plan
+		p.LocalJoinDomains = s.localJoinDomains
 	}
 	var data []byte
 	if s.NodeInfo.Data != nil {
@@ -496,6 +497,9 @@ func generateScope(proc *process.Process, p *pipeline.Pipeline, ctx *scopeContex
 	}
 
 	s = newScope(magicType(p.GetPipelineType()))
+	if ctx.parent == nil {
+		s.localJoinDomains = p.LocalJoinDomains
+	}
 	s.IsEnd = p.IsEnd
 	s.IsLoad = p.IsLoad
 	s.IsRemote = isRemote

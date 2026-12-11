@@ -47,7 +47,7 @@ func TestDeepRuntimeFilterPhysicalAdmission(t *testing.T) {
 		{name: "lazy startup", edit: func(_ *Compile, c, _ *Scope) { c.LazyPreScopes = true }},
 		{name: "unstarted prescope", edit: func(_ *Compile, c, _ *Scope) { c.Magic = Normal }},
 		{name: "serial execution", edit: func(c *Compile, _, _ *Scope) { c.execType = plan2.ExecTypeTP }},
-		{name: "unproved complete input", edit: func(c *Compile, _, _ *Scope) { c.completeDeepRuntimeFilterBuilds = nil }},
+		{name: "unproved complete input", edit: func(c *Compile, _, _ *Scope) { c.completeBroadcastBuilds = nil }},
 		{name: "cloned publisher", edit: func(_ *Compile, _, p *Scope) {
 			scan := table_scan.NewArgument()
 			t.Cleanup(scan.Release)
@@ -57,7 +57,7 @@ func TestDeepRuntimeFilterPhysicalAdmission(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &Compile{proc: newPlanTestProcess(t), addr: "local:6001", execType: plan2.ExecTypeAP_ONECN,
-				deepRuntimeFilterTags: map[int32]bool{tag: true}}
+				completeBroadcastBuilds: make(map[vm.Operator]bool)}
 			c.proc.SetMessageBoard(message.NewMessageBoard())
 			cn := engine.Node{Id: "local", Addr: c.addr, Mcpu: 1}
 			consumer := makeRuntimeFilterConsumerScope(tag, cn)
@@ -67,7 +67,7 @@ func TestDeepRuntimeFilterPhysicalAdmission(t *testing.T) {
 			t.Cleanup(build.Release)
 			producer.Proc = c.proc.NewNoContextChildProc(0)
 			consumer.PreScopes = []*Scope{producer}
-			c.noteCompleteBroadcastRuntimeFilterBuild(build)
+			c.noteCompleteBroadcastBuild(build)
 			if tc.edit != nil {
 				tc.edit(c, consumer, producer)
 			}
@@ -106,7 +106,7 @@ func TestDeepRuntimeFilterDistributedAdmission(t *testing.T) {
 			remote := engine.Node{Id: "remote", Addr: "remote:6001", Mcpu: 1}
 			c := &Compile{proc: newPlanTestProcess(t), addr: local.Addr,
 				execType: plan2.ExecTypeAP_MULTICN, cnList: engine.Nodes{local, remote},
-				deepRuntimeFilterTags: map[int32]bool{tag: true}}
+				completeBroadcastBuilds: make(map[vm.Operator]bool)}
 			c.proc.SetMessageBoard(message.NewMessageBoard())
 			roots := make([]*Scope, 0, len(c.cnList))
 			builds := make([]*hashbuild.HashBuild, 0, len(c.cnList))
@@ -116,7 +116,7 @@ func TestDeepRuntimeFilterDistributedAdmission(t *testing.T) {
 				producer.Magic = Remote
 				producer.Proc = c.proc.NewNoContextChildProc(0)
 				consumer.PreScopes = append(consumer.PreScopes, producer)
-				c.noteCompleteBroadcastRuntimeFilterBuild(build)
+				c.noteCompleteBroadcastBuild(build)
 				builds = append(builds, build)
 				return build
 			}
@@ -166,7 +166,7 @@ func TestDeepRuntimeFilterCompleteBroadcastBuild(t *testing.T) {
 	c.anal = &AnalyzeModule{qry: &plan.Query{}}
 	c.cnList = engine.Nodes{{Id: "local", Addr: c.addr, Mcpu: 4}}
 	c.proc.SetMessageBoard(message.NewMessageBoard())
-	c.deepRuntimeFilterTags = map[int32]bool{tag: true}
+	c.completeBroadcastBuilds = make(map[vm.Operator]bool)
 	input := newScope(Remote)
 	var probe *Scope
 	t.Cleanup(func() {
@@ -196,7 +196,7 @@ func TestDeepRuntimeFilterCompleteBroadcastBuild(t *testing.T) {
 	require.Equal(t, 1, producer.NodeInfo.Mcpu)
 	count := 0
 	_ = vm.HandleAllOp(producer.RootOp, func(_ vm.Operator, op vm.Operator) error {
-		if c.completeDeepRuntimeFilterBuilds[op] {
+		if c.completeBroadcastBuilds[op] {
 			count++
 		}
 		return nil
@@ -245,7 +245,7 @@ func TestDeepRuntimeFilterCompilesAcrossInnerShuffle(t *testing.T) {
 	tags, safe := plan2.DeepOrdinaryRuntimeFilterTags(query)
 	require.True(t, safe)
 	require.Equal(t, []int32{tag}, tags)
-	c.deepRuntimeFilterTags = map[int32]bool{tag: true}
+	c.completeBroadcastBuilds = make(map[vm.Operator]bool)
 	var scopes []*Scope
 	t.Cleanup(func() {
 		for _, scope := range scopes {

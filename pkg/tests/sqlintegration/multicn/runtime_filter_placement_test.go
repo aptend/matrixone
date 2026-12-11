@@ -18,6 +18,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -213,6 +215,81 @@ join deep_keys d on f.k=d.k order by f.k,b.v`
 				require.NoError(t, err)
 				require.Equal(t, want, result)
 			})
+		})
+
+		t.Run("complete join domain in each fragment", func(t *testing.T) {
+			// More distinct build keys than the existing ordinary non-PK IN
+			// limit, but a selective domain. Analyze both actual key columns.
+			for _, statement := range []string{
+				"create table domain_fact(id int primary key, k int)",
+				"insert into domain_fact select result, result from generate_series(1,65536) g",
+				"create table domain_keys(k int primary key)",
+				"insert into domain_keys select result*2 from generate_series(1,12000) g",
+				"select mo_ctl('dn','flush','" + schema + ".domain_fact')",
+				"select mo_ctl('dn','flush','" + schema + ".domain_keys')",
+			} {
+				_, err := conn.ExecContext(ctx, statement)
+				require.NoError(t, err, statement)
+			}
+			const query = `select count(*), sum(f.id) from domain_fact f join domain_keys d on f.k=d.k`
+			// Object ownership is independent of the SQL ingress. Execute on
+			// both coordinators, so the single immutable fact object exercises
+			// both the local and the decoded remote probe without random object
+			// placement or extra data. EXPLAIN ANALYZE merges remote counters;
+			// the physical deployment contains only local operator counters.
+			var localFiltered, remoteFiltered bool
+			for i := range 2 {
+				func() {
+					service, err := cluster.GetCNService(i)
+					require.NoError(t, err)
+					inventory := clusterservice.GetMOCluster(service.ServiceID())
+					refresh, ok := inventory.(clusterservice.AuthoritativeRefresher)
+					require.True(t, ok)
+					require.NoError(t, refresh.Refresh(ctx))
+					workers := 0
+					inventory.GetCNService(clusterservice.NewSelector(), func(metadata.CNService) bool { workers++; return true })
+					require.Equal(t, 2, workers)
+					db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/%s", service.GetServiceConfig().CN.Frontend.Port, schema))
+					require.NoError(t, err)
+					defer db.Close()
+					conn, err := db.Conn(ctx)
+					require.NoError(t, err)
+					defer conn.Close()
+					for _, statement := range []string{"set max_dop=2", "set session optimizer_hints='joinOrdering=1,disableRightJoin=1'",
+						"analyze table domain_fact(k) fullscan", "analyze table domain_keys(k) fullscan"} {
+						_, err := conn.ExecContext(ctx, statement)
+						require.NoError(t, err, statement)
+					}
+					var count, sum int64
+					require.NoError(t, conn.QueryRowContext(ctx, query).Scan(&count, &sum))
+					require.EqualValues(t, 12000, count)
+					require.EqualValues(t, 12000*12001, sum)
+					analyzed, err := testutils.QueryText(ctx, conn, "explain analyze "+query)
+					require.NoError(t, err)
+					matches := regexp.MustCompile(`(?m)Table Scan on ` + schema + `\.domain_fact\s*\n\s*Analyze: [^\n]*outputRows=(\d+) `).FindStringSubmatch(analyzed)
+					require.Len(t, matches, 2, analyzed)
+					rows, err := strconv.Atoi(matches[1])
+					require.NoError(t, err)
+					require.GreaterOrEqual(t, rows, 12000, analyzed)
+					require.Less(t, rows, 65536, analyzed)
+					physical, err := testutils.QueryText(ctx, conn, "explain phyplan analyze "+query)
+					require.NoError(t, err)
+					localRejected := 0
+					for _, m := range regexp.MustCompile(`RuntimeDomainRejectedRows:(\d+)`).FindAllStringSubmatch(physical, -1) {
+						n, err := strconv.Atoi(m[1])
+						require.NoError(t, err)
+						localRejected += n
+					}
+					localFiltered = localFiltered || localRejected > 0
+					if 65536-rows > localRejected {
+						require.Contains(t, physical, "cross-cn receiver info:")
+						remoteFiltered = true
+					}
+					t.Logf("coordinator=%d, scan output=%d, local rejected=%d", i, rows, localRejected)
+				}()
+			}
+			require.True(t, localFiltered, "local fragment must apply domain")
+			require.True(t, remoteFiltered, "remote fragment must apply domain")
 		})
 	})
 }

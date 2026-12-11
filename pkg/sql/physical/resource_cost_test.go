@@ -156,3 +156,34 @@ func TestResourceBoundUsesPhysicalTopologyForAlternativeReview(t *testing.T) {
 	topology.Groups["wire"] = CapacityGroup{Bytes, Known(0.5)}
 	require.EqualValues(t, 60, estimate(t, topology, distributed...).FloorSeconds)
 }
+
+func TestResourceBoundSeparatesStageLanesFromHostCapacity(t *testing.T) {
+	topology := twoWorkerTopology()
+	// Two stages overlap on a 14-core CN. The serial final stage cannot
+	// use its idle cores, while both stages still share the host's budget.
+	parallel := workerWork("a", 140, 0)
+	parallel.MaxCPULanes = 14
+	serial := workerWork("a", 30, 0)
+	serial.MaxCPULanes = 1
+	bound := estimate(t, topology, Region{ID: 0, Workers: []WorkerWork{parallel, serial}})
+	require.EqualValues(t, 170.0/14, bound.ResourceSeconds)
+	require.EqualValues(t, 30, bound.LaneSeconds)
+	require.EqualValues(t, 30, bound.FloorSeconds)
+	// Moving the serial stage onto another CN does not increase its lane cap.
+	serial.Worker = "b"
+	bound = estimate(t, topology, Region{ID: 0, Workers: []WorkerWork{parallel, serial}})
+	require.EqualValues(t, 10, bound.ResourceSeconds)
+	require.EqualValues(t, 30, bound.FloorSeconds)
+	// A blocking predecessor extends the critical path, unlike overlapping
+	// work, and widening an actual stage can reduce the floor.
+	bound = estimate(t, topology, Region{ID: 0, Workers: []WorkerWork{parallel}},
+		Region{ID: 1, After: []int{0}, Workers: []WorkerWork{serial}})
+	require.EqualValues(t, 40, bound.FloorSeconds)
+	serial.MaxCPULanes = 3
+	bound = estimate(t, topology, Region{ID: 0, Workers: []WorkerWork{parallel}},
+		Region{ID: 1, After: []int{0}, Workers: []WorkerWork{serial}})
+	require.EqualValues(t, 20, bound.FloorSeconds)
+	serial.MaxCPULanes = -1
+	_, err := EstimateResourceBound(context.Background(), topology, []Region{{ID: 0, Workers: []WorkerWork{serial}}})
+	require.Error(t, err)
+}

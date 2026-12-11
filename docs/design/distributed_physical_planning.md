@@ -149,13 +149,20 @@ path lower bound is the maximum of these two results:
 
 ```
 group_floor[g] = sum(region_work[g]) / capacity[g]
-region_floor[r] = max(work[r,g] / capacity[g])
+lane_floor[stage,owner] = cpu_work[stage,owner] / max_cpu_lanes[stage,owner]
+region_floor[r] = max(work[r,g] / capacity[g], lane_floor[stage,owner] in r)
 query_floor = max(max(group_floor), longest_blocking_path(region_floor))
 ```
 
+Stages with an explicit finite CPU lane restriction submit separate work
+items; aggregate observations without a stage lane bound still supply only
+a resource floor. Lanes are upper bounds on simultaneous work, not measured
+average CPU usage. Distinct stage work still charges the shared CPU groups;
+the lane constraint does not reserve or duplicate CPU capacity.
+
 This is a capacity floor under the supplied rates/work model, **not** a
 complete elapsed-time predictor or upper bound; unresolved queue waits,
-sender lane limits, startup, sampling uncertainty and cache effects remain
+unmodeled sender lane limits, startup, sampling uncertainty and cache effects remain
 visible gaps. Rates estimated from observed throughput are scenario inputs,
 not proven physical ceilings. In shadow output report known components and
 unknowns separately. Compare candidate floors and resource demands, but do
@@ -195,6 +202,58 @@ first, topology changes for later plan review); larger production selection
 remains draft until stage estimation/calibration and physical properties are
 reviewed. No release contract, wire format, memory admission or execution
 behavior changes in this increment.
+
+### Producer-local exchange observations (first diagnostic increment)
+
+Doris and StarRocks separate data movement from operator computation and
+pipeline dependency or backpressure waits. They compare physical alternatives
+using CPU, memory and exchange work, rather than treating elapsed operator
+timers as CPU demand. See [StarRocks CostModel](https://github.com/StarRocks/starrocks/blob/main/fe/fe-core/src/main/java/com/starrocks/sql/optimizer/cost/CostModel.java),
+[StarRocks pipeline metrics](https://docs.starrocks.io/docs/best_practices/query_tuning/query_profile_operator_metrics/),
+and [Doris CostModel](https://github.com/apache/doris/blob/master/fe/fe-core/src/main/java/org/apache/doris/nereids/cost/CostModel.java).
+
+The 129 Q65/Q24a observation showed a local Shuffle consumer charging
+waiting for its async producer as activity, a Connector charging channel
+backpressure as activity, and distributed Dispatch with no exported payload
+measurement. The immediate fix is to expose the missing diagnostics at their
+existing owners. Do not change the statement resource/billing contract in
+this increment. The planner must not consume the legacy active timer as CPU.
+
+* Shuffle exposes elapsed routing (including its pool copy and lock work),
+  consumer input wait, and producer output/backpressure wait. The producer's
+  counters are written only by that producer, the consumer has its own input
+  counter, and the existing producer completion barrier precedes publishing
+  the counters in Reset. Synchronous shuffle uses the same definitions.
+  Child execution is excluded from routing and producer wait. These are
+  additive lane durations, not elapsed query time or CPU samples.
+* Connector observes the wait for downstream signal capacity and the elapsed
+  local enqueue (copy plus queue notification). Dispatch observes local
+  enqueue, remote receiver registration, serialization, batch-credit reserve,
+  and transport write durations separately. Serialization is performed once
+  when the encoded buffer is reused; each successful write contributes the
+  actual submitted encoded payload bytes, excluding protocol framing. Count
+  complete batches only after every fragment has been accepted, count partial
+  accepted bytes on errors, and never count rejected or retired receivers as
+  delivered batches. These observations are totals at each dispatch sender,
+  not per-destination measurements, exact bytes on the wire, or coverage of
+  every remote result stream.
+* Reuse the existing sparse per-operator `ExtraStats` export; no per-query
+  Prometheus labels, new RPC, background task, resource grant, or changes to
+  the producer/consumer protocol. Constant-size counters are cleared at the
+  existing reuse/Reset boundary, and at most one small map is allocated per
+  observed operator at publication. The instrumentation is per batch or
+  blocking boundary, never per row. Unobserved paths remain unknown.
+
+Verification uses existing direct-handoff, cancellation and remote-send
+fixtures: prove routing and waits are distinguishable, producer results are
+published after termination, use/reuse does not mix generations, and accepted
+message lengths are counted exactly once across broadcast, fragmentation,
+retirement or error. This is an observational bug-fix increment authorized
+by the direction to learn from the two engines; production candidate selection
+and further cross-stream metrics are outside this increment. The existing
+resource model still compares only explicit work/capacity and blocking paths.
+Future planning estimates should derive CPU work and exchange bytes with
+physical properties, then use actual lane limits and shared resource topology.
 
 Use finite estimates and conservative bounds for unknown stats; retain the
 previous legal plan when cost uncertainty does not establish a meaningful

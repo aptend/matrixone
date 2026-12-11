@@ -66,6 +66,11 @@ type WorkerWork struct {
 	Worker     string
 	CPUSeconds Quantity
 	ReadBytes  Quantity
+	// MaxCPULanes is an upper bound on simultaneous CPU-active lanes for
+	// this work item, independent of the host/CN quota. Zero means the
+	// caller supplied aggregate work without a separate stage lane bound.
+	// Distinct constrained stage work must be submitted as separate items.
+	MaxCPULanes int
 }
 
 type ExchangeWork struct {
@@ -94,6 +99,7 @@ type GroupCost struct {
 type ResourceBound struct {
 	Groups              map[string]GroupCost
 	ResourceSeconds     float64
+	LaneSeconds         float64
 	CriticalPathSeconds float64
 	FloorSeconds        float64
 	Unknown             []string
@@ -127,6 +133,7 @@ func EstimateResourceBound(ctx context.Context, topology Topology, regions []Reg
 			before = max(before, value)
 		}
 		work := make(map[string]float64)
+		regionFloor := float64(0)
 		charge := func(label string, units WorkUnit, amount Quantity, groups []string) error {
 			if !amount.Known {
 				markUnknown(label + " work")
@@ -170,6 +177,14 @@ func EstimateResourceBound(ctx context.Context, topology Topology, regions []Reg
 			if err := charge(owner.Worker+" CPU", CoreSeconds, owner.CPUSeconds, worker.CPU); err != nil {
 				return ResourceBound{}, err
 			}
+			if owner.MaxCPULanes < 0 {
+				return ResourceBound{}, fmt.Errorf("invalid lane bound for worker %q", owner.Worker)
+			}
+			if owner.MaxCPULanes > 0 && owner.CPUSeconds.Known {
+				laneSeconds := owner.CPUSeconds.Value / float64(owner.MaxCPULanes)
+				regionFloor = max(regionFloor, laneSeconds)
+				result.LaneSeconds = max(result.LaneSeconds, laneSeconds)
+			}
 			if err := charge(owner.Worker+" read", Bytes, owner.ReadBytes, worker.Read); err != nil {
 				return ResourceBound{}, err
 			}
@@ -191,7 +206,6 @@ func EstimateResourceBound(ctx context.Context, topology Topology, regions []Reg
 				return ResourceBound{}, err
 			}
 		}
-		regionFloor := float64(0)
 		ids := make([]string, 0, len(work))
 		for id := range work {
 			ids = append(ids, id)

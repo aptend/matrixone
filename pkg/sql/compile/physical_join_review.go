@@ -242,21 +242,32 @@ func (c *Compile) preferCoordinatorBuildDelivery(node, left, right *plan.Node, p
 	if !attached {
 		return false
 	}
-	// This is a local rejection bound, never a memory grant on a peer.
-	cap, err := c.proc.ExecutionQueryCapHint()
-	if err != nil || cap == 0 {
+	cap := c.localQueryRemaining()
+	if cap == 0 {
 		return false
-	}
-	if snap := c.proc.ExecutionResourceSnapshot(); snap.ID != 0 && !snap.Closed {
-		if snap.Used >= snap.Cap {
-			return false
-		}
-		cap = min(cap, snap.Cap-snap.Used)
 	}
 	p, b := reviewProjectedInput(left, owners), reviewProjectedInput(right, source)
 	return physical.PreferBuildDelivery(reviewPayload(p.Rows, p.DenseRowBytes),
 		reviewPayload(b.Rows, b.DeclaredRowBytes), reviewBuildResident(b.Rows, b.DeclaredRowBytes, 1, 1),
 		physical.Known(float64(cap)), len(owners))
+}
+
+// A local rejection bound, never a reservation or a memory grant on a peer.
+func (c *Compile) localQueryRemaining() uint64 {
+	if c.proc == nil {
+		return 0
+	}
+	limit, err := c.proc.ExecutionQueryCapHint()
+	if err != nil {
+		return 0
+	}
+	if s := c.proc.ExecutionResourceSnapshot(); s.ID != 0 {
+		if s.Closed || s.Used >= s.Cap {
+			return 0
+		}
+		limit = min(limit, s.Cap-s.Used)
+	}
+	return limit
 }
 
 func reviewScopeOwners(scopes []*Scope, workers engine.Nodes) ([]joinReviewOwner, bool) {

@@ -97,20 +97,11 @@ func (c *Compile) distributedDistinctOwners(node *plan.Node, worker engine.Node,
 	if !remote {
 		return 1
 	}
-	limit, err := c.proc.ExecutionQueryCapHint()
-	if err != nil {
-		return 1
-	}
-	if s := c.proc.ExecutionResourceSnapshot(); s.ID != 0 {
-		if s.Closed || s.Used >= s.Cap {
-			return 1
-		}
-		limit = min(limit, s.Cap-s.Used)
-	}
+	limit := c.localQueryRemaining()
 	input := reviewProjectedInput(node, nil)
 	payload := reviewPayload(input.Rows, input.DenseRowBytes)
 	batch := reviewPayload(physical.Known(float64(objectio.BlockMaxRows)), input.DeclaredRowBytes)
-	return physical.DistinctOwners(min(dop, worker.Mcpu), payload, batch,
+	return physical.DistinctOwners(min(dop, worker.Mcpu, shuffle.MaxOwnedBuckets), payload, batch,
 		uint64(group.AutoSpillMem()), uint64(group.MinAutoSpillMem), limit)
 }
 
@@ -170,6 +161,12 @@ func (c *Compile) compileParallelUnionDistinctOwners(node *plan.Node, left, righ
 		router.ShuffleKeyColumns = append([]int32(nil), keys...)
 		router.BucketNum = int32(dop)
 		router.DrainAllBuckets = true
+		if node.SpillMem == 0 {
+			// The distributed placement caps its owners to the local exchange
+			// limit. Account the two routers' output with the query as well.
+			router.OwnedOutput = true
+			router.OwnedColumnCount = len(node.ProjectList)
+		}
 		router.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		source.setRootOperator(router)
 		send, err := constructLocalDispatchFromScopes(i, owners, source)

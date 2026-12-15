@@ -227,6 +227,13 @@ func TestLocalDistinctOwnersShareAutomaticTriggers(t *testing.T) {
 		result[0].release()
 	})
 	merge := result[0].RootOp.(*group.MergeGroup)
+	require.Len(t, owners[0].PreScopes, 2)
+	for _, feeder := range owners[0].PreScopes {
+		router := feeder.RootOp.GetOperatorBase().GetChildren(0).(*shuffle.Shuffle)
+		require.True(t, router.OwnedOutput)
+		require.Equal(t, len(union.ProjectList), router.OwnedColumnCount)
+		require.LessOrEqual(t, int(router.BucketNum), shuffle.MaxOwnedBuckets)
+	}
 	require.Equal(t, 3, merge.LocalAutoSpillShares)
 	require.Zero(t, merge.SpillMem)
 	for _, owner := range owners {

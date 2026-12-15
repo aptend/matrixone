@@ -238,10 +238,11 @@ func TestLocalRepartitionConsumesIndependentWindowStreams(t *testing.T) {
 	require.Len(t, probe, 2)
 	build := []*Scope{newShuffleJoinTestScope(t, nodes[0], 1)}
 	build[0].NodeInfo.Addr = nodes[1].Addr
-	_, ok := c.coordinatorWindowShuffle(join, probe, build)
-	require.False(t, ok)
-	build[0].NodeInfo.Addr = nodes[0].Addr
 	right := &plan.Node{Stats: &plan.Stats{Dop: 2}, ProjectList: []*plan.Expr{makeMarkJoinTestColumn(1, 0, true)}}
+	require.True(t, c.selectPhysicalJoin(join, win, right, probe, build).gather)
+	require.True(t, join.Stats.HashmapStats.Shuffle, "selection must not mutate the reference plan")
+	build[0].NodeInfo.Addr = nodes[0].Addr
+	require.Equal(t, nodes[:1], c.selectPhysicalJoin(join, win, right, probe, build).localShuffle)
 	result := c.compileJoin(join, win, right, probe, build)
 	t.Cleanup(func() { ReleaseScopes(result) })
 	require.Len(t, result, buckets)

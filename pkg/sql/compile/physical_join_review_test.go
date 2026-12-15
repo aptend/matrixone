@@ -65,6 +65,10 @@ func TestCoordinatorBuildDelivery(t *testing.T) {
 			probes := []*Scope{newShuffleJoinTestScope(t, workers[1], 4), newShuffleJoinTestScope(t, workers[0], 4)}
 			build := newShuffleJoinTestScope(t, workers[0], 1)
 			build.setRootOperator(windowop.NewArgument())
+			choice := c.selectPhysicalJoin(node, left, right, probes, []*Scope{build})
+			require.Equal(t, tc.wantProbes == 1, choice.gather)
+			require.Empty(t, choice.localShuffle)
+			require.False(t, build.IsEnd, "selection must not attach senders")
 			result := c.compileJoin(node, left, right, probes, []*Scope{build})
 			defer ReleaseScopes(result)
 			require.Len(t, result, tc.wantProbes)
@@ -209,7 +213,7 @@ func TestSelectPhysicalJoinUsesActualRangeOwners(t *testing.T) {
 	}
 	probe, build := scopes(left), scopes(right)
 	before := c.proc.ExecutionResourceSnapshot()
-	selectNode := func() *plan.Node { return c.selectPhysicalJoin(node, left, right, probe, build) }
+	selectNode := func() *plan.Node { return c.selectPhysicalJoin(node, left, right, probe, build).node }
 	selected := selectNode()
 	require.NotSame(t, node, selected)
 	require.EqualValues(t, 1, selected.Stats.HashmapStats.ShuffleColIdx)

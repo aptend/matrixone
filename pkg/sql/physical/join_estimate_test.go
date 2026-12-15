@@ -22,6 +22,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestPreferBuildDelivery(t *testing.T) {
+	probe, build, resident, cap := Known(120), Known(40), Known(90), Known(100)
+	require.True(t, PreferBuildDelivery(probe, build, resident, cap, 2))
+	require.False(t, PreferBuildDelivery(probe, build, resident, cap, 3)) // equal traffic
+	require.False(t, PreferBuildDelivery(probe, build, cap, cap, 2))
+	require.False(t, PreferBuildDelivery(probe, Quantity{}, resident, cap, 2))
+}
+
 func TestJoinTrafficUsesExplicitDistributionUncertainty(t *testing.T) {
 	topology := twoWorkerTopology()
 	owners := []string{"a", "b"}

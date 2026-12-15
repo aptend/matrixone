@@ -6886,7 +6886,7 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 		if owner, ok := c.coordinatorWindowShuffle(node, probeScopes, buildScopes); ok {
 			windowTargets = engine.Nodes{owner}
 		} else {
-			mustGather = true
+			mustGather = !c.preferCoordinatorBuildDelivery(node, left, right, probeScopes, buildScopes)
 		}
 	}
 	if mustGather {

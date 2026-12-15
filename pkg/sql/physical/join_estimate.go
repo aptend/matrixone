@@ -38,6 +38,24 @@ type TrafficEstimate struct {
 	Uniform Quantity
 }
 
+// PreferBuildDelivery compares the two legal routes for a complete build
+// produced on a probe owner. A gather moves the other probes to that owner;
+// broadcast sends one copy of the build to each other owner, not each lane.
+// Equal probe shares are an estimate, not an asserted partition property.
+// Charge the declared build width against even the dense probe estimate.
+func PreferBuildDelivery(probeDense, buildDeclared, resident, budget Quantity, owners int) bool {
+	if owners < 2 {
+		return false
+	}
+	for _, q := range []Quantity{probeDense, buildDeclared, resident, budget} {
+		if !q.Known || !finiteNonnegative(q.Value) {
+			return false
+		}
+	}
+	// Both sides have the same (owners-1) remote destinations/sources.
+	return resident.Value < budget.Value && buildDeclared.Value < probeDense.Value/float64(owners)
+}
+
 func EstimateJoinTraffic(ctx context.Context, topology Topology, probe, build InputVolume, choice JoinExchange) (TrafficEstimate, error) {
 	if err := ctx.Err(); err != nil {
 		return TrafficEstimate{}, err

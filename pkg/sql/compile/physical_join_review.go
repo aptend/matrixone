@@ -194,6 +194,71 @@ func (c *Compile) selectPhysicalJoin(node, left, right *plan.Node, probeScopes, 
 	return applyEquivalentShuffleKey(c.pn.GetQuery(), node, r, selected)
 }
 
+// A coordinator-only producer need not pin its consumers. Existing broadcast
+// lowering can attach the producer to the colocated probe and dispatch only
+// its output batches. Each probe owner then constructs its own JoinMap.
+func (c *Compile) preferCoordinatorBuildDelivery(node, left, right *plan.Node, probe, build []*Scope) bool {
+	if c.execType != plan2.ExecTypeAP_MULTICN || c.isPrepare || c.proc == nil ||
+		c.pn.GetQuery() == nil || c.pn.GetQuery().StmtType != plan.Query_SELECT ||
+		node.IsRightJoin || (node.JoinType != plan.Node_INNER && node.JoinType != plan.Node_SEMI) ||
+		node.Stats.HashmapStats.Shuffle || len(node.RuntimeFilterBuildList) != 0 || len(node.RuntimeFilterProbeList) != 0 ||
+		len(probe) < 2 || !c.scopesRunOnCoordinator(build) || scopesContainOperator(probe, vm.Window) ||
+		scopesContainOperator(probe, vm.MergeRecursive) || scopesContainOperator(build, vm.MergeRecursive) {
+		return false
+	}
+	if _, pinned := sinkScanDependencyNode(probe, build); pinned {
+		return false
+	}
+	// Do not replicate expression evaluation or change the ownership of
+	// shared builds. IsEquiJoinCondition can reorient its arguments.
+	if len(node.OnList) == 0 {
+		return false
+	}
+	for _, expr := range node.OnList {
+		args := expr.GetF().GetArgs()
+		if len(args) != 2 || args[0].GetCol() == nil || args[1].GetCol() == nil ||
+			!plan2.IsEquiJoinCondition(plan2.DeepCopyExpr(expr)) {
+			return false
+		}
+	}
+	workers := c.materializeScheduledWorkers(c.scheduledQueryWorkers())
+	owners, ok := reviewScopeOwners(probe, workers)
+	if !ok || len(owners) != len(probe) {
+		return false
+	}
+	local := c.currentCNWorker().ID
+	source, ok := reviewScopeOwners(build, workers)
+	if !ok || source[0].Worker != local {
+		return false
+	}
+	// Match the actual attachment order in compileBuildSideForBroadcastJoin.
+	attached := false
+	for _, s := range probe {
+		if sameExecutionNode(s.NodeInfo, build[0].NodeInfo) {
+			attached = sameExecutionAddr(s.NodeInfo.Addr, c.addr)
+			break
+		}
+	}
+	if !attached {
+		return false
+	}
+	// This is a local rejection bound, never a memory grant on a peer.
+	cap, err := c.proc.ExecutionQueryCapHint()
+	if err != nil || cap == 0 {
+		return false
+	}
+	if snap := c.proc.ExecutionResourceSnapshot(); snap.ID != 0 && !snap.Closed {
+		if snap.Used >= snap.Cap {
+			return false
+		}
+		cap = min(cap, snap.Cap-snap.Used)
+	}
+	p, b := reviewProjectedInput(left, owners), reviewProjectedInput(right, source)
+	return physical.PreferBuildDelivery(reviewPayload(p.Rows, p.DenseRowBytes),
+		reviewPayload(b.Rows, b.DeclaredRowBytes), reviewBuildResident(b.Rows, b.DeclaredRowBytes, 1, 1),
+		physical.Known(float64(cap)), len(owners))
+}
+
 func reviewScopeOwners(scopes []*Scope, workers engine.Nodes) ([]joinReviewOwner, bool) {
 	lanes := make(map[string]int, len(workers))
 	for _, s := range scopes {

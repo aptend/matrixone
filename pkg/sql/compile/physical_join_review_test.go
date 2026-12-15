@@ -27,10 +27,54 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	windowop "github.com/matrixorigin/matrixone/pkg/sql/colexec/window"
 	"github.com/matrixorigin/matrixone/pkg/sql/physical"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
+
+func TestCoordinatorBuildDelivery(t *testing.T) {
+	workers := engine.Nodes{{Id: "a", Addr: "local:6001", Mcpu: 4}, {Id: "b", Addr: "remote:6001", Mcpu: 4}}
+	for _, tc := range []struct {
+		name       string
+		rows       float64
+		wantProbes int
+	}{
+		{"small complete build", 20, 2},
+		{"expensive copies", 80000, 1},
+		{"unknown build", -1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCompileForShuffleJoinTest(t, workers)
+			c.execType = plan2.ExecTypeAP_MULTICN
+			lock := mock_lock.NewMockLockService(gomock.NewController(t))
+			lock.EXPECT().GetConfig().Return(lockservice.Config{ServiceID: "a"}).AnyTimes()
+			c.proc.Base.LockService = lock
+			c.proc.Base.Lim.Size = 1 << 30
+			node := newShuffleJoinTestNode(4)
+			node.Stats.HashmapStats.Shuffle = false
+			node.JoinType = plan.Node_SEMI
+			left := &plan.Node{Stats: &plan.Stats{Outcnt: 100000}, ProjectList: []*plan.Expr{makeMarkJoinTestColumn(0, 0, true)}}
+			right := &plan.Node{ProjectList: []*plan.Expr{makeMarkJoinTestColumn(1, 0, true)}}
+			if tc.rows >= 0 {
+				right.Stats = &plan.Stats{Outcnt: tc.rows}
+			}
+			c.pn = &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{StmtType: plan.Query_SELECT, Nodes: []*plan.Node{left, right, node}}}}
+			// Remote comes first: attaching the source to probe[0] would encode Window remotely.
+			probes := []*Scope{newShuffleJoinTestScope(t, workers[1], 4), newShuffleJoinTestScope(t, workers[0], 4)}
+			build := newShuffleJoinTestScope(t, workers[0], 1)
+			build.setRootOperator(windowop.NewArgument())
+			result := c.compileJoin(node, left, right, probes, []*Scope{build})
+			defer ReleaseScopes(result)
+			require.Len(t, result, tc.wantProbes)
+			for _, s := range result {
+				require.Equal(t, s.NodeInfo.Addr == c.addr, scopesContainOperator([]*Scope{s}, vm.Window))
+				require.True(t, scopesContainOperator([]*Scope{s}, vm.HashBuild))
+			}
+		})
+	}
+}
 
 func TestReviewProjectedInputUsesMaterializedSlots(t *testing.T) {
 	node := &plan.Node{NodeId: 10, Stats: &plan.Stats{Outcnt: 100, Rowsize: 10000},

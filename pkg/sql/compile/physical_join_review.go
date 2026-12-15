@@ -170,9 +170,32 @@ func (c *Compile) collectJoinBoundary(node, left, right *plan.Node, probeScopes,
 	return r, workers, local.Id
 }
 
-// selectPhysicalJoin is the normal physical decision boundary. The current
-// rule changes only the routing key within the chosen execution family.
-func (c *Compile) selectPhysicalJoin(node, left, right *plan.Node, probeScopes, buildScopes []*Scope) *plan.Node {
+// Decide on complete inputs, before inserting a gather, allocating receivers
+// or changing the join's shuffle metadata. A local-only subtree constrains its
+// own execution. It need not constrain the delivery of its completed batches.
+type physicalJoinChoice struct {
+	node         *plan.Node
+	gather       bool
+	localShuffle engine.Nodes
+}
+
+func (c *Compile) selectPhysicalJoin(node, left, right *plan.Node, probe, build []*Scope) physicalJoinChoice {
+	if hasODKUParentLookup(node) || containsStatementInvariantDiagnosticInList(c.proc, node.OnList) {
+		return physicalJoinChoice{node: node, gather: true}
+	}
+	if c.joinNeedsLocalWindow(node, probe, build) {
+		if owner, ok := c.coordinatorWindowShuffle(node, probe, build); ok {
+			return physicalJoinChoice{node: node, localShuffle: engine.Nodes{owner}}
+		}
+		return physicalJoinChoice{node: node, gather: !c.preferCoordinatorBuildDelivery(node, left, right, probe, build)}
+	}
+	if node.Stats.HashmapStats.Shuffle {
+		node = c.selectRangeShuffleKey(node, left, right, probe, build)
+	}
+	return physicalJoinChoice{node: node}
+}
+
+func (c *Compile) selectRangeShuffleKey(node, left, right *plan.Node, probeScopes, buildScopes []*Scope) *plan.Node {
 	if c.execType != plan2.ExecTypeAP_MULTICN || len(c.cnList) < 2 || c.isPrepare || c.proc == nil ||
 		len(node.OnList) < 2 || node.GetStats().GetHashmapStats().GetShuffleType() != plan.ShuffleType_Range ||
 		equivalentShuffleLegality(c.pn.GetQuery(), node) != "" {

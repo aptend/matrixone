@@ -80,6 +80,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/unionall"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/value_scan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/vectorscan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/window"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -879,6 +880,13 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			in.Limit = plan2.MakePlan2Uint64ConstExprWithType(t.ScanCutoffLimit)
 			in.TopValueTag = t.ScanCutoffTag
 		}
+	case *window.Window:
+		if t.PartitionTopN || len(t.WinSpecList) == 0 || len(t.WinSpecList) != len(t.Aggs) {
+			return -1, nil, moerr.NewNotSupportedNoCtx("remote window requires ordinary window specifications")
+		}
+		in.Window = &pipeline.Window{WinSpecList: t.WinSpecList, Aggs: convertToPipelineAggregates(t.Aggs)}
+		in.OrderBy = t.Fs
+		in.SpillMem = t.SpillThreshold
 	case *partition.Partition:
 		in.OrderBy = t.OrderBySpecs
 		in.Limit = t.Limit
@@ -1529,6 +1537,22 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 			arg.ScanCutoffLimit = value
 			arg.ScanCutoffTag = opr.TopValueTag
 		}
+		op = arg
+	case vm.Window:
+		t := opr.GetWindow()
+		if t == nil || len(t.WinSpecList) == 0 || len(t.WinSpecList) != len(t.Aggs) {
+			return nil, moerr.NewInternalErrorNoCtx("invalid remote window specifications")
+		}
+		for i, spec := range t.WinSpecList {
+			if spec.GetW().GetWindowFunc().GetF().GetFunc() == nil || t.Aggs[i] == nil {
+				return nil, moerr.NewInternalErrorNoCtx("missing remote window function")
+			}
+		}
+		arg := window.NewArgument()
+		arg.WinSpecList = t.WinSpecList
+		arg.Aggs = convertToAggregates(t.Aggs)
+		arg.Fs = opr.OrderBy
+		arg.SpillThreshold = opr.SpillMem
 		op = arg
 	case vm.Partition:
 		arg := partition.NewArgument()

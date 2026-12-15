@@ -20,7 +20,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/partition"
 	windowop "github.com/matrixorigin/matrixone/pkg/sql/colexec/window"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
@@ -204,6 +206,51 @@ func TestJoinWindowStagePlacement(t *testing.T) {
 	require.True(t, c.joinNeedsLocalWindow(node, []*Scope{local}, []*Scope{local}))
 	c.cnList = nodes[1:]
 	require.True(t, c.joinNeedsLocalWindow(node, []*Scope{local}, []*Scope{local}))
+}
+
+func TestLocalRepartitionConsumesIndependentWindowStreams(t *testing.T) {
+	nodes := engine.Nodes{{Id: "local", Addr: "local:6001", Mcpu: 2}, {Id: "peer", Addr: "peer:6001", Mcpu: 2}}
+	c := newCompileForShuffleJoinTest(t, nodes)
+	c.ncpu, c.isPrepare, c.execType = 2, false, plan2.ExecTypeAP_MULTICN
+	c.proc.Base.Lim.Size = 64 << 20
+	c.pn = &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{StmtType: plan.Query_SELECT}}}
+	join := newShuffleJoinTestNode(2)
+	require.Zero(t, c.localRepartitionBuckets(join)) // existing layout must survive reuse
+	join.Stats.HashmapStats.ShuffleMethod = plan.ShuffleMethod_Normal
+	buckets := c.localRepartitionBuckets(join)
+	require.Equal(t, 2, buckets)
+
+	col := makeMarkJoinTestColumn(0, 0, true)
+	win := newRowNumberWindowNodeForTest()
+	win.NodeType, win.SpillMem = plan.Node_WINDOW, 256<<20
+	win.Stats = &plan.Stats{Outcnt: 1e6, TableCnt: 1e6}
+	win.ProjectList = []*plan.Expr{col}
+	win.WinSpecList[0].GetW().PartitionBy = win.ProjectList
+	win.Limit = plan2.MakePlan2Uint64ConstExprWithType(3)
+	require.False(t, c.preferLocalWindowStreams(win, 2, buckets))
+	win.Limit = nil
+
+	src := newShuffleJoinTestScope(t, nodes[0], 1)
+	src.setRootOperator(partition.NewArgument())
+	require.Equal(t, 2, c.parallelPartitionWindow(win, []*Scope{src}))
+	require.True(t, c.preferLocalWindowStreams(win, 2, buckets))
+	probe := c.compileWinForConsumer(win, []*Scope{src}, buckets)
+	require.Len(t, probe, 2)
+	build := []*Scope{newShuffleJoinTestScope(t, nodes[0], 1)}
+	build[0].NodeInfo.Addr = nodes[1].Addr
+	right := &plan.Node{Stats: &plan.Stats{Dop: 2}, ProjectList: []*plan.Expr{makeMarkJoinTestColumn(1, 0, true)}}
+	require.True(t, c.selectPhysicalJoin(join, win, right, probe, build).gather)
+	require.True(t, join.Stats.HashmapStats.Shuffle, "selection must not mutate the reference plan")
+	build[0].NodeInfo.Addr = nodes[0].Addr
+	require.Equal(t, nodes[:1], c.selectPhysicalJoin(join, win, right, probe, build).localShuffle)
+	result := c.compileJoin(join, win, right, probe, build)
+	t.Cleanup(func() { ReleaseScopes(result) })
+	require.Len(t, result, buckets)
+	for _, bucket := range result {
+		require.Len(t, bucket.Proc.Reg.MergeReceivers, 2)
+		require.Len(t, bucket.PreScopes[0].Proc.Reg.MergeReceivers, 1)
+		require.Equal(t, c.addr, bucket.NodeInfo.Addr)
+	}
 }
 
 func TestCompileLocalShuffleKeepsWindowInputs(t *testing.T) {

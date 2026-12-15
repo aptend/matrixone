@@ -16,6 +16,7 @@ package compile
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
@@ -46,8 +47,8 @@ func (c *Compile) joinInputsOnCoordinator(probe, build []*Scope) bool {
 	return true
 }
 
-// A WINDOW scope cannot be encoded remotely. Preserve its coordinator stage
-// before either broadcast or shuffle attaches it to a different scope tree.
+// Do not move a coordinator Window. A distributed shuffle can consume
+// windows already running on their complete partition owners.
 func (c *Compile) joinNeedsLocalWindow(node *plan.Node, probe, build []*Scope) bool {
 	localInputs := c.joinInputsOnCoordinator(probe, build)
 	if !node.Stats.HashmapStats.Shuffle && localInputs {
@@ -62,6 +63,17 @@ func (c *Compile) joinNeedsLocalWindow(node *plan.Node, probe, build []*Scope) b
 		owner, pinned := sinkScanDependencyNode(probe, build)
 		if !pinned || sameExecutionAddr(owner.Addr, c.addr) {
 			return false
+		}
+	}
+	if hasWindow && !localInputs && c.distributedWindowOwners() {
+		h := node.Stats.HashmapStats
+		if h.Shuffle && h.ShuffleMethod == plan.ShuffleMethod_Normal &&
+			h.ShuffleTypeForMultiCN == plan.ShuffleTypeForMultiCN_Simple &&
+			canReuseDistributedShuffleJoin(probe, c.cnList, len(probe)/len(c.cnList)) &&
+			canReuseDistributedShuffleJoin(build, c.cnList, len(build)/len(c.cnList)) {
+			if _, pinned := sinkScanDependencyNode(probe, build); !pinned {
+				return false
+			}
 		}
 	}
 	return hasWindow
@@ -80,13 +92,63 @@ func (c *Compile) coordinatorQueryWorker() (engine.Node, bool) {
 	return engine.Node{}, false
 }
 
-// A coordinator-local shuffle can consume two single-stream local inputs
-// containing Window operators without serializing either tree. Keep the
-// original fallback for remote or pinned inputs and for existing shuffle reuse.
+// Request independent streams only from immediate children. The actual
+// placement still depends on the owner and dependencies of both inputs.
+func (c *Compile) localRepartitionBuckets(node *plan.Node) int {
+	if len(c.cnList) < 2 || c.execType != plan2.ExecTypeAP_MULTICN || c.isPrepare ||
+		node.Stats == nil || node.Stats.HashmapStats == nil || !node.Stats.HashmapStats.Shuffle ||
+		node.Stats.Dop <= 1 || node.Stats.HashmapStats.ShuffleMethod != plan.ShuffleMethod_Normal ||
+		c.pn.GetQuery() == nil || c.pn.GetQuery().StmtType != plan.Query_SELECT {
+		return 0
+	}
+	switch node.JoinType {
+	case plan.Node_INNER, plan.Node_LEFT, plan.Node_RIGHT, plan.Node_OUTER, plan.Node_SEMI, plan.Node_ANTI:
+	default:
+		return 0
+	}
+	worker, ok := c.coordinatorQueryWorker()
+	if !ok || int(node.Stats.Dop) > worker.Mcpu || c.requiresCoordinator(node) ||
+		hasODKUParentLookup(node) || containsStatementInvariantDiagnosticInList(c.proc, node.OnList) {
+		return 0
+	}
+	return int(node.Stats.Dop)
+}
+
+func (c *Compile) localShuffleInput(scopes []*Scope, buckets int) bool {
+	if len(scopes) == 1 {
+		return c.scopesRunOnCoordinator(scopes)
+	}
+	if len(scopes) == 0 || len(scopes) > buckets {
+		return false
+	}
+	for _, s := range scopes {
+		if s == nil || s.IsEnd || s.IsRemote || s.HasPartialResults ||
+			s.NodeInfo.Mcpu != 1 || !sameExecutionAddr(s.NodeInfo.Addr, c.addr) || s.RootOp == nil {
+			return false
+		}
+		op := s.RootOp
+		if op.OpType() == vm.Projection && op.GetOperatorBase().NumChildren() == 1 {
+			op = op.GetOperatorBase().GetChildren(0)
+		}
+		if op.OpType() != vm.Window {
+			return false
+		}
+	}
+	return true
+}
+
+// Local Window pipelines need no remote encoding. Keep the original
+// fallback for remote or pinned inputs and for existing shuffle reuse.
 func (c *Compile) coordinatorWindowShuffle(node *plan.Node, probe, build []*Scope) (engine.Node, bool) {
 	if len(c.cnList) < 2 || !node.Stats.HashmapStats.Shuffle ||
-		node.Stats.Dop <= 1 || node.Stats.HashmapStats.ShuffleMethod != plan.ShuffleMethod_Normal ||
-		!c.scopesRunOnCoordinator(probe) || !c.scopesRunOnCoordinator(build) {
+		node.Stats.Dop <= 1 || node.Stats.HashmapStats.ShuffleMethod != plan.ShuffleMethod_Normal {
+		return engine.Node{}, false
+	}
+	buckets := 0
+	if len(probe) > 1 || len(build) > 1 {
+		buckets = c.localRepartitionBuckets(node)
+	}
+	if !c.localShuffleInput(probe, buckets) || !c.localShuffleInput(build, buckets) {
 		return engine.Node{}, false
 	}
 	if _, pinned := sinkScanDependencyNode(probe, build); pinned {

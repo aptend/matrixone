@@ -20,16 +20,20 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 )
 
 // windowGroupPartition proves ownership, not cardinality: a partition containing
 // the Group's shuffle key cannot span different aggregate buckets. Keep casts,
-// custom equality keys, partial groups and multi-CN placement on the old path.
+// custom equality keys and partial groups on the old path.
 func (c *Compile) windowGroupPartition(node *plan.Node, nodes []*plan.Node) *plan.Node {
-	if c.isPrepare || c.IsTpQuery() || len(c.cnList) != 1 || len(node.Children) != 1 ||
-		len(node.WinSpecList) == 0 || node.SpillMem < 0 || !simplePartitionWindow(node) {
+	if c.isPrepare || c.IsTpQuery() || len(node.Children) != 1 || node.SpillMem < 0 ||
+		!simplePartitionWindow(node) {
+		return nil
+	}
+	if len(c.cnList) != 1 && !c.distributedWindowOwners() {
 		return nil
 	}
 	partition := nodes[node.Children[0]]
@@ -38,6 +42,9 @@ func (c *Compile) windowGroupPartition(node *plan.Node, nodes []*plan.Node) *pla
 		partition.PartitionAlgorithm != plan.Node_PARTITION_ALGORITHM_SORT || len(partition.FilterList) != 0 {
 		return nil
 	}
+	// Ordinary Window consumes one complete batch per partition. Only
+	// Partition.OrderBy is remapped to producer slots: Window.PartitionBy
+	// may still use binding tags. PartitionTopN remaps both and is excluded.
 	group := nodes[partition.Children[0]]
 	for _, n := range []*plan.Node{partition, node} {
 		if c.requiresCoordinator(n) {
@@ -192,15 +199,16 @@ func isWindowJoinOwner(s *Scope, index, count, dop int) bool {
 
 func (c *Compile) compileGroupPartitionWindow(node, partition *plan.Node, ss []*Scope, joinDop int) []*Scope {
 	owners := 0
+	multi := len(c.cnList) > 1
 	for i, scope := range ss {
 		// The direct shuffled AGG must still be the physical producer:
 		// reject collects, dispatches, partial aggregates or a replaced root.
 		g, ok := scope.RootOp.(*group.Group)
 		owned := ok && g.NeedEval && !g.DynamicGrouping
 		if joinDop > 0 {
-			owned = isWindowJoinOwner(scope, i, len(ss), joinDop)
+			owned = isWindowJoinOwner(scope, i, len(ss), joinDop*len(c.cnList))
 		}
-		if !owned || scope.HasPartialResults || scope.NodeInfo.Addr != c.addr {
+		if !owned || scope.HasPartialResults || (!multi && scope.NodeInfo.Addr != c.addr) {
 			owners = 0
 			break
 		}
@@ -212,11 +220,17 @@ func (c *Compile) compileGroupPartitionWindow(node, partition *plan.Node, ss []*
 	var threshold int64
 	if owners > 1 {
 		threshold = node.SpillMem / int64(owners)
-		if node.SpillMem == 0 {
+		if node.SpillMem == 0 && !multi {
 			threshold = min(colexec.ResolveSpillThreshold(0), c.autoLocalSpillTarget()/int64(owners))
 		}
 	}
-	reuse := threshold > 0
+	// For a distributed automatic window, zero is resolved on the owner CN.
+	reuse := threshold > 0 || (multi && owners > 1 && node.SpillMem == 0)
+	if multi {
+		// A packed worker scope or missing owner invalidates the global bucket
+		// layout even when the logical plan calls for an ordinary shuffle.
+		reuse = reuse && canReuseDistributedShuffleJoin(ss, c.cnList, len(ss)/len(c.cnList))
+	}
 	c.setAnalyzeCurrent(ss, int(partition.NodeId))
 	if reuse {
 		first := c.anal.isFirst
@@ -247,4 +261,9 @@ func (c *Compile) compileGroupPartitionWindow(node, partition *plan.Node, ss []*
 		ss = c.compileWin(node, ss)
 	}
 	return c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, ss)))
+}
+
+func (c *Compile) distributedWindowOwners() bool {
+	return !c.isPrepare && len(c.cnList) > 1 && c.execType == plan2.ExecTypeAP_MULTICN &&
+		c.pn.GetQuery() != nil && c.pn.GetQuery().StmtType == plan.Query_SELECT
 }

@@ -85,10 +85,19 @@ func TestWindowReusesGroupBucketOwnership(t *testing.T) {
 		eligible          bool
 		mcpu              int
 		lostPhysicalOwner bool
+		distributed       bool
 	}{
 		{name: "same grouping key", eligible: true},
 		{name: "auto shares the stage across physical lanes", eligible: true, mcpu: 4, edit: func(_ *Compile, ns []*plan.Node) {
 			ns[3].SpillMem = 0
+		}},
+		{name: "automatic threshold resolved on each CN", eligible: true, distributed: true, edit: func(_ *Compile, ns []*plan.Node) {
+			ns[3].SpillMem = 0
+		}},
+		{name: "complete CN buckets", eligible: true, distributed: true},
+		{name: "missing remote owner", eligible: true, distributed: true, lostPhysicalOwner: true},
+		{name: "ordinary window retains binder tag", eligible: true, distributed: true, edit: func(_ *Compile, ns []*plan.Node) {
+			ns[3].WinSpecList[0].GetW().PartitionBy[0] = plan2.GetColExpr(types.T_int64.ToType().PlanType(), 11, 0)
 		}},
 		{name: "parallel scope retains its owners", eligible: true, mcpu: 4},
 		{name: "logical shuffle but physical owner lost", eligible: true, lostPhysicalOwner: true},
@@ -115,6 +124,10 @@ func TestWindowReusesGroupBucketOwnership(t *testing.T) {
 					WinSpecList: []*plan.Expr{{Expr: &plan.Expr_W{W: &plan.WindowSpec{Name: "sum", WindowFunc: fn, PartitionBy: []*plan.Expr{col}}}}}},
 			}
 			c.pn = &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{StmtType: plan.Query_SELECT, Nodes: nodes, Steps: []int32{3}}}}
+			if tc.distributed {
+				c.cnList = append(c.cnList, engine.Node{Addr: "peer:18000", Mcpu: 16})
+				c.execType = plan2.ExecTypeAP_MULTICN
+			}
 			if tc.edit != nil {
 				tc.edit(c, nodes)
 			}
@@ -132,9 +145,12 @@ func TestWindowReusesGroupBucketOwnership(t *testing.T) {
 			if tc.mcpu > 0 {
 				scopes[0].NodeInfo.Mcpu = tc.mcpu
 			}
-			for _, scope := range scopes {
+			for i, scope := range scopes {
 				scope.NodeInfo.Addr = c.addr
-				if tc.lostPhysicalOwner {
+				if tc.distributed && !tc.lostPhysicalOwner {
+					scope.NodeInfo.Addr = c.cnList[i].Addr
+				}
+				if !tc.distributed && tc.lostPhysicalOwner {
 					continue
 				}
 				g := group.NewArgument()
@@ -173,7 +189,9 @@ func TestWindowReusesGroupBucketOwnership(t *testing.T) {
 				}
 				require.IsType(t, &partition.Partition{}, op)
 			}
-			if nodes[3].SpillMem == 0 {
+			if tc.distributed && nodes[3].SpillMem == 0 {
+				require.Zero(t, spill)
+			} else if nodes[3].SpillMem == 0 {
 				require.Positive(t, spill)
 				require.LessOrEqual(t, spill, int64(512<<20))
 			} else {

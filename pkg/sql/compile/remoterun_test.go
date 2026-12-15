@@ -87,6 +87,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/top"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/value_scan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/window"
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	planfunction "github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -602,6 +603,24 @@ func TestRemoteRunOperatorCodecRoundTrip(t *testing.T) {
 		require.Equal(t, original.OrderBySpec, restoredOrder.OrderBySpec)
 		_, ownsAllocation := any(restoredOrder).(executionAllocationAccountOwner)
 		require.True(t, ownsAllocation)
+	})
+
+	t.Run("Window", func(t *testing.T) {
+		col := plan.GetColExpr(types.T_int64.ToType().PlanType(), 0, 0)
+		fn, err := plan.BindFuncExprImplByPlanExpr(proc.Ctx, "sum", []*planpb.Expr{col})
+		require.NoError(t, err)
+		spec := &planpb.WindowSpec{Name: "sum", WindowFunc: fn, PartitionBy: []*planpb.Expr{col}}
+		original := constructWindow(proc.Ctx, &planpb.Node{SpillMem: 16 << 20,
+			WinSpecList: []*planpb.Expr{{Expr: &planpb.Expr_W{W: spec}}}}, proc)
+		defer original.Release()
+		restored := roundTrip(t, original).(*window.Window)
+		defer restored.Release()
+		require.Equal(t, original.SpillThreshold, restored.SpillThreshold)
+		require.Equal(t, original.WinSpecList, restored.WinSpecList)
+		require.Equal(t, original.Aggs[0].GetAggID(), restored.Aggs[0].GetAggID())
+		original.PartitionTopN = true
+		_, _, err = convertToPipelineInstruction(original, proc, ctx, 1)
+		require.ErrorContains(t, err, "ordinary window")
 	})
 
 	t.Run("OrderScanCutoffHint", func(t *testing.T) {

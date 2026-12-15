@@ -15,10 +15,12 @@
 package compile
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/partition"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/window"
+	"github.com/matrixorigin/matrixone/pkg/sql/physical"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 )
 
@@ -101,7 +103,25 @@ func (c *Compile) compileParallelPartitionWindow(node *plan.Node, source *Scope,
 		owner.setRootOperator(arg)
 	}
 	c.anal.isFirst = false
-	return []*Scope{c.newMergeScope(owners)}
+	return owners
+}
+
+// Only an unordered, direct repartition consumer may bypass the final
+// fan-in. Filters and expressions still run on their original single stream.
+func (c *Compile) preferLocalWindowStreams(node *plan.Node, streams, buckets int) bool {
+	if buckets < streams || node.Limit != nil || node.Offset != nil || len(node.OrderBy) != 0 ||
+		len(node.FilterList) != 0 || c.requiresCoordinator(node) {
+		return false
+	}
+	for _, expr := range node.ProjectList {
+		if expr.GetCol() == nil {
+			return false
+		}
+	}
+	input := reviewProjectedInput(node, nil)
+	payload := reviewPayload(input.Rows, input.DenseRowBytes)
+	batch := reviewPayload(physical.Known(float64(objectio.BlockMaxRows)), input.DeclaredRowBytes)
+	return physical.PreferLocalStreams(payload, batch, streams, buckets, c.localQueryRemaining())
 }
 
 // sharedTotalWindow keeps an OVER () aggregate in the parallel scope of its

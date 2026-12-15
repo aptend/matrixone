@@ -24,19 +24,38 @@ import (
 // complete. A lone HashBuild elsewhere is not evidence of complete keys.
 func (c *Compile) noteCompleteBroadcastBuild(op vm.Operator) vm.Operator {
 	build, ok := op.(*hashbuild.HashBuild)
-	if !ok || build.IsShuffle || c.completeBroadcastBuilds == nil {
+	if !ok || build.IsShuffle {
 		return op
+	}
+	if c.completeBroadcastBuilds == nil {
+		if c.execType != plan2.ExecTypeAP_MULTICN || !build.RuntimeFilterSpec.GetScalarPredicate() {
+			return op
+		}
+		c.completeBroadcastBuilds = make(map[vm.Operator]bool)
 	}
 	c.completeBroadcastBuilds[op] = true
 	return op
 }
 
-func (c *Compile) validateDeepRuntimeFilterTopology(tags []int32, logicalSafe bool, roots []*Scope) {
-	if len(tags) == 0 {
-		return
+func (c *Compile) completeFilterPublisher(producer *Scope, tag int32) *hashbuild.HashBuild {
+	if producer.NodeInfo.Mcpu != 1 {
+		return nil
 	}
-	topology := collectRuntimeFilterTopology(roots, tags)
-	safe := logicalSafe && !c.IsTpQuery() && len(c.dependentSourceScopes) == 0 && c.proc != nil && c.proc.GetMessageBoard() != nil
+	var publisher *hashbuild.HashBuild
+	_ = vm.HandleAllOp(producer.RootOp, func(_ vm.Operator, op vm.Operator) error {
+		if build, ok := op.(*hashbuild.HashBuild); ok && build.RuntimeFilterSpec.GetTag() == tag &&
+			!build.IsShuffle && c.completeBroadcastBuilds[op] {
+			publisher = build
+		}
+		return nil
+	})
+	return publisher
+}
+
+// runtimeFilterBoardOwners returns nil when eager startup and board ownership
+// cannot be proved. The boolean distinguishes remote from local-only trees.
+func (c *Compile) runtimeFilterBoardOwners(roots []*Scope) (map[*Scope]string, bool) {
+	safe := !c.IsTpQuery() && len(c.dependentSourceScopes) == 0 && c.proc != nil && c.proc.GetMessageBoard() != nil
 	// The coordinator has its own message board. Eager RemoteRun fragments on
 	// another CN share the statement's remote execution generation and board.
 	// A nested inter-CN hop (including back to the coordinator) is not proved
@@ -88,9 +107,21 @@ func (c *Compile) validateDeepRuntimeFilterTopology(tags []int32, logicalSafe bo
 			walk(root, c.addr)
 		}
 	}
+	if !safe {
+		return nil, false
+	}
+	return visited, hasRemote
+}
+
+func (c *Compile) validateDeepRuntimeFilterTopology(tags []int32, logicalSafe bool, roots []*Scope) {
+	if len(tags) == 0 {
+		return
+	}
+	topology := collectRuntimeFilterTopology(roots, tags)
+	visited, hasRemote := c.runtimeFilterBoardOwners(roots)
 	for _, tag := range tags {
 		producers, consumers := topology.producers[tag], topology.consumers[tag]
-		admitted := safe && len(producers) > 0 && len(consumers) > 0
+		admitted := logicalSafe && visited != nil && len(producers) > 0 && len(consumers) > 0
 		if admitted && hasRemote {
 			// Compare actual board domains, not merely logical worker IDs.
 			publishers := make(map[string]bool, len(producers))
@@ -120,17 +151,7 @@ func (c *Compile) validateDeepRuntimeFilterTopology(tags []int32, logicalSafe bo
 			if !admitted {
 				break
 			}
-			complete := false
-			if producer.NodeInfo.Mcpu == 1 {
-				_ = vm.HandleAllOp(producer.RootOp, func(_ vm.Operator, op vm.Operator) error {
-					if build, ok := op.(*hashbuild.HashBuild); ok && build.RuntimeFilterSpec != nil &&
-						build.RuntimeFilterSpec.Tag == tag && !build.IsShuffle && c.completeBroadcastBuilds[op] {
-						complete = true
-					}
-					return nil
-				})
-			}
-			admitted = complete
+			admitted = c.completeFilterPublisher(producer, tag) != nil
 		}
 		if !admitted {
 			// This removes the publisher and installs private source-node views,

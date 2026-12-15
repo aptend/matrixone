@@ -94,6 +94,9 @@ type Group struct {
 	ctr      container
 	NeedEval bool
 	SpillMem int64
+	// LocalAutoSpillShares divides the trigger among coordinator-local
+	// operators without turning off adaptive spill or changing SpillMem.
+	LocalAutoSpillShares int
 	// Optional, planner-proved key-only membership for a raw final group.
 	MembershipThreshold int64
 	MembershipKeyIndex  int
@@ -715,20 +718,23 @@ func (ctr *container) isSpilling() bool {
 	return len(ctr.currentSpillBkt) > 0
 }
 
-func (ctr *container) setSpillMem(m int64) {
+// MinAutoSpillMem is the floor used to size one automatic Group.
+const MinAutoSpillMem int64 = common.MiB * 128
+
+// AutoSpillMem is the static spill trigger for an unsplit Group, not a
+// reservation. Adaptive pressure may make the operator spill sooner.
+func AutoSpillMem() int64 {
+	fileCacheMem := fileservice.GlobalMemoryCacheSizeHint.Load()
+	mem := (int64(system.MemoryTotal()) - fileCacheMem) / int64(system.GoMaxProcs()) / 8
+	return max(mem, MinAutoSpillMem)
+}
+
+func (ctr *container) setSpillMem(m int64, shares int) {
 	ctr.autoSpill = m == 0
-	if m == 0 {
-		// 0 means auto config.   Here the formula is made up on the fly.
-		fileCacheMem := fileservice.GlobalMemoryCacheSizeHint.Load()
-		mem := (int64(system.MemoryTotal()) - fileCacheMem) / int64(system.GoMaxProcs()) / 8
-		// min 128MB
-		if mem < common.MiB*128 {
-			mem = common.MiB * 128
-		}
-		ctr.spillMem = mem
-	} else {
-		ctr.spillMem = m
+	if ctr.autoSpill {
+		m = AutoSpillMem() / int64(max(1, shares))
 	}
+	ctr.spillMem = m
 }
 
 func (ctr *container) ensureMemoryGrowthParticipant() error {
@@ -1284,6 +1290,8 @@ type MergeGroup struct {
 
 	ctr      container
 	SpillMem int64
+	// Include this final merge in the same local split as its partials.
+	LocalAutoSpillShares int
 
 	Aggs []aggexec.AggFuncExecExpression
 

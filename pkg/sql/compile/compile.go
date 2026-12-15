@@ -6425,8 +6425,8 @@ func (c *Compile) setProjection(node *plan.Node, s *Scope) {
 func (c *Compile) compileUnion(node *plan.Node, left, right []*Scope, preserveOwners bool) []*Scope {
 	left = c.mergeShuffleScopesIfNeeded(left, false)
 	right = c.mergeShuffleScopesIfNeeded(right, false)
-	if keys, dop := c.parallelUnionDistinct(node, left, right); dop > 1 {
-		owners := c.compileParallelUnionDistinctOwners(node, left, right, keys, dop)
+	if placement := c.parallelUnionDistinct(node, preserveOwners, left, right); placement.owners > 1 {
+		owners := c.compileParallelUnionDistinctOwners(node, left, right, placement)
 		if preserveOwners {
 			return owners
 		}
@@ -8659,10 +8659,19 @@ func (c *Compile) compileMergeGroup(
 	} else {
 		var aggs []aggexec.AggFuncExecExpression
 		groupingAware := false
+		// A split UNION feeds N partials and a final merge. Share one
+		// automatic trigger across all N+1 operators of this second stage.
+		shares := 0
+		if len(ss) > 1 && node.SpillMem == 0 && ns[node.Children[0]].GetNodeType() == plan.Node_UNION {
+			if owner, ok := ss[0].RootOp.(*group.Group); ok && owner.LocalAutoSpillShares == len(ss) {
+				shares = len(ss) + 1
+			}
+		}
 
 		currentFirstFlag := c.anal.isFirst
 		for i := range ss {
 			op := constructGroup(c.proc.Ctx, node, ns[node.Children[0]], false, 0, c.proc)
+			op.LocalAutoSpillShares = shares
 			op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			ss[i].setRootOperator(op)
 
@@ -8681,6 +8690,7 @@ func (c *Compile) compileMergeGroup(
 
 		currentFirstFlag = c.anal.isFirst
 		arg := constructMergeGroup(node, ns[node.Children[0]], aggs, groupingAware)
+		arg.LocalAutoSpillShares = shares
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		rs.setRootOperator(arg)
 		c.anal.isFirst = false

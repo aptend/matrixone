@@ -2427,12 +2427,17 @@ func TestGroupedOrderedPercentileSpill(t *testing.T) {
 
 func TestDistinctGroupConcatUsesConfiguredSpillThreshold(t *testing.T) {
 	var ctr container
-	ctr.setSpillMem(123)
+	ctr.setSpillMem(123, 2)
 	require.Equal(t, int64(123), ctr.spillMem)
 	require.False(t, ctr.autoSpill)
 
-	ctr.setSpillMem(0)
-	require.Positive(t, ctr.spillMem)
+	ctr.setSpillMem(0, 0)
+	threshold := ctr.spillMem
+	require.GreaterOrEqual(t, threshold, MinAutoSpillMem)
+	require.True(t, ctr.autoSpill)
+
+	ctr.setSpillMem(0, 3)
+	require.Equal(t, threshold/3, ctr.spillMem)
 	require.True(t, ctr.autoSpill)
 }
 

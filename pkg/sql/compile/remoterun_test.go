@@ -676,6 +676,18 @@ func TestRemoteRunOperatorCodecRoundTrip(t *testing.T) {
 		require.True(t, restored.(*group.Group).DynamicGrouping)
 	})
 
+	t.Run("GroupMembership", func(t *testing.T) {
+		original := group.NewArgument()
+		defer original.Release()
+		original.NeedEval = true
+		original.MembershipThreshold = 5
+		original.MembershipKeyIndex = 1
+		restored := roundTrip(t, original).(*group.Group)
+		defer restored.Release()
+		require.Equal(t, original.MembershipThreshold, restored.MembershipThreshold)
+		require.Equal(t, original.MembershipKeyIndex, restored.MembershipKeyIndex)
+	})
+
 	t.Run("SortRollupIsCoordinatorOnly", func(t *testing.T) {
 		original := group.NewArgument()
 		original.SortRollup = true

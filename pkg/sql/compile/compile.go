@@ -6657,8 +6657,8 @@ func (c *Compile) setProjection(node *plan.Node, s *Scope) {
 func (c *Compile) compileUnion(node *plan.Node, left, right []*Scope, preserveOwners bool) []*Scope {
 	left = c.mergeShuffleScopesIfNeeded(left, false)
 	right = c.mergeShuffleScopesIfNeeded(right, false)
-	if keys, dop := c.parallelUnionDistinct(node, left, right); dop > 1 {
-		owners := c.compileParallelUnionDistinctOwners(node, left, right, keys, dop)
+	if placement := c.parallelUnionDistinct(node, preserveOwners, left, right); placement.owners > 1 {
+		owners := c.compileParallelUnionDistinctOwners(node, left, right, placement)
 		if preserveOwners {
 			return owners
 		}
@@ -6673,7 +6673,7 @@ func (c *Compile) compileUnionInput(step, nodeID int32, nodes []*plan.Node, pres
 	if node.SpillMem == 0 && node.Limit == nil && node.Offset == nil && len(node.OrderBy) == 0 && len(node.FilterList) == 0 && !node.FilterIsBarrier &&
 		(canPreserveParallelUnionAllBranches(nodes[node.Children[0]]) || canPreserveParallelUnionAllBranches(nodes[node.Children[1]])) &&
 		c.workersAreOnlyCoordinator() {
-		if _, dop := c.parallelUnionDistinct(node); dop > 2 {
+		if c.parallelUnionDistinct(node, preserveOwners).owners > 2 {
 			compileSide = c.compileParallelUnionAllBranch
 		}
 	}
@@ -9066,10 +9066,19 @@ func (c *Compile) compileMergeGroup(
 		groupingAware := false
 		var hashMode int32
 		keyNullable := false
+		// A split UNION feeds N partials and a final merge. Share one
+		// automatic trigger across all N+1 operators of this second stage.
+		shares := 0
+		if len(ss) > 1 && node.SpillMem == 0 && ns[node.Children[0]].GetNodeType() == plan.Node_UNION {
+			if owner, ok := ss[0].RootOp.(*group.Group); ok && owner.LocalAutoSpillShares == len(ss) {
+				shares = len(ss) + 1
+			}
+		}
 
 		currentFirstFlag := c.anal.isFirst
 		for i := range ss {
 			op := constructGroup(c.proc.Ctx, node, ns[node.Children[0]], false, 0, c.proc)
+			op.LocalAutoSpillShares = shares
 			op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			ss[i].setRootOperator(op)
 
@@ -9094,6 +9103,7 @@ func (c *Compile) compileMergeGroup(
 		currentFirstFlag = c.anal.isFirst
 		arg := constructMergeGroup(node, ns[node.Children[0]], aggs, groupingAware)
 		arg.PartialHashMode, arg.PartialKeyNullable = hashMode, keyNullable
+		arg.LocalAutoSpillShares = shares
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		rs.setRootOperator(arg)
 		c.anal.isFirst = false

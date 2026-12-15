@@ -165,6 +165,10 @@ message Group {
   // results, as the partial Group computes them from the same plan node.
   int32 partial_hash_mode = 16;
   bool partial_key_nullable = 17;
+  // GROUP only: the consumer needs existence of a qualifying group per
+  // membership key. Zero threshold keeps the full counting path.
+  int64 membership_threshold = 18;
+  int32 membership_key_index = 19;
 }
 
 message Insert {

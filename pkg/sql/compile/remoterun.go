@@ -818,13 +818,15 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 				"sort rollup cannot be serialized for remote execution")
 		}
 		in.Agg = &pipeline.Group{
-			NeedEval:        t.NeedEval,
-			SpillMem:        t.SpillMem,
-			GroupingFlag:    t.GroupingFlag,
-			DynamicGrouping: t.DynamicGrouping,
-			Exprs:           t.GroupBy,
-			Aggs:            convertToPipelineAggregates(t.Aggs),
-			GroupByHashKey:  t.GroupByHashKey,
+			NeedEval:            t.NeedEval,
+			SpillMem:            t.SpillMem,
+			GroupingFlag:        t.GroupingFlag,
+			DynamicGrouping:     t.DynamicGrouping,
+			Exprs:               t.GroupBy,
+			Aggs:                convertToPipelineAggregates(t.Aggs),
+			GroupByHashKey:      t.GroupByHashKey,
+			MembershipThreshold: t.MembershipThreshold,
+			MembershipKeyIndex:  int32(t.MembershipKeyIndex),
 		}
 		in.ProjectList = t.ProjectList
 	case *sample.Sample:
@@ -1470,6 +1472,8 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.DynamicGrouping = t.DynamicGrouping
 		arg.GroupBy = t.Exprs
 		arg.GroupByHashKey = t.GroupByHashKey
+		arg.MembershipThreshold = t.MembershipThreshold
+		arg.MembershipKeyIndex = int(t.MembershipKeyIndex)
 		arg.Aggs = convertToAggregates(t.Aggs)
 		arg.ProjectList = opr.ProjectList
 		op = arg

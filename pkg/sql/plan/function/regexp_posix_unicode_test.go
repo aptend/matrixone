@@ -567,6 +567,62 @@ func TestRegexpPosixUnicodeWordBoundaryAcrossSubjectSizes(t *testing.T) {
 	require.Equal(t, beforeActiveBytes, regexp2ActiveSubjectBytes.Load())
 }
 
+func TestRegexpPosixUnicodeSpaceAcrossSubjectSizes(t *testing.T) {
+	beforeActiveBytes := regexp2ActiveSubjectBytes.Load()
+	rs := newOpBuiltInRegexp().regMap
+
+	for _, tc := range []struct {
+		name    string
+		pattern string
+		suffix  string
+		want    bool
+	}{
+		{name: "ascii_space", pattern: `[[:space:]][[:digit:]]$`, suffix: " 1", want: true},
+		{name: "nbsp", pattern: `[[:space:]][[:digit:]]$`, suffix: "\u00a01", want: true},
+		{name: "nonspace", pattern: `[[:space:]][[:digit:]]$`, suffix: "x1", want: false},
+		{name: "nel_is_not_ecma_space", pattern: `[[:space:]][[:digit:]]$`, suffix: "\u00851", want: false},
+		{name: "feff_is_ecma_space", pattern: `[[:space:]][[:digit:]]$`, suffix: "\ufeff1", want: true},
+		{name: "outer_negated_nbsp", pattern: `[^[:space:][:digit:]]$`, suffix: "\u00a0", want: false},
+		{name: "outer_negated_ascii_space", pattern: `[^[:space:][:digit:]]$`, suffix: " ", want: false},
+		{name: "outer_negated_nonspace", pattern: `[^[:space:][:digit:]]$`, suffix: "x", want: true},
+		{name: "inner_negated_nbsp", pattern: `[[:^space:]][[:digit:]]$`, suffix: "\u00a01", want: false},
+		{name: "inner_negated_ascii_space", pattern: `[[:^space:]][[:digit:]]$`, suffix: " 1", want: false},
+		{name: "inner_negated_nonspace", pattern: `[[:^space:]][[:digit:]]$`, suffix: "x1", want: true},
+		{name: "inner_negated_nel", pattern: `[[:^space:]][[:digit:]]$`, suffix: "\u00851", want: true},
+		{name: "inner_negated_feff", pattern: `[[:^space:]][[:digit:]]$`, suffix: "\ufeff1", want: false},
+		{name: "quoted_space_literal", pattern: `\Q[[:space:]]\E[[:digit:]]$`, suffix: "[[:space:]]1", want: true},
+	} {
+		t.Run(tc.name+"_ordinary", func(t *testing.T) {
+			require.False(t, useLargeSubjectRE2ForUnicodePOSIX(tc.pattern, tc.suffix, false))
+			got, err := rs.regularMatchWithPureMatchType(tc.pattern, tc.suffix, false, "")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+		t.Run(tc.name+"_threshold_route", func(t *testing.T) {
+			subject := strings.Repeat("x", regexp2MaxSubjectBytes-len(tc.suffix)) + tc.suffix
+			require.Len(t, subject, regexp2MaxSubjectBytes)
+			require.False(t, useLargeSubjectRE2ForUnicodePOSIX(tc.pattern, subject, false))
+		})
+		t.Run(tc.name+"_large", func(t *testing.T) {
+			subject := strings.Repeat("x", regexp2MaxSubjectBytes) + tc.suffix
+			require.True(t, useLargeSubjectRE2ForUnicodePOSIX(tc.pattern, subject, false))
+			got, err := rs.regularMatchWithPureMatchType(tc.pattern, subject, false, "")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	t.Run("translation", func(t *testing.T) {
+		got, err := translateUnicodePOSIXPatternForRE2(`[[:space:]][[:digit:]]$`, false)
+		require.NoError(t, err)
+		require.Equal(t, `[\x{9}-\x{D}\x{20}\x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}-\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}][\p{Nd}]$`, got)
+		got, err = translateUnicodePOSIXPatternForRE2(`[[:^space:]][[:digit:]]$`, false)
+		require.NoError(t, err)
+		require.Equal(t, `[\x{0}-\x{8}\x{E}-\x{1F}\x{21}-\x{9F}\x{A1}-\x{167F}\x{1681}-\x{1FFF}\x{200B}-\x{2027}\x{202A}-\x{202E}\x{2030}-\x{205E}\x{2060}-\x{2FFF}\x{3001}-\x{FEFE}\x{FF00}-\x{10FFFF}][\p{Nd}]$`, got)
+	})
+	require.Equal(t, beforeActiveBytes, regexp2ActiveSubjectBytes.Load())
+}
+
 func TestRegexpPosixUnicodeLargeSubject(t *testing.T) {
 	beforeActiveBytes := regexp2ActiveSubjectBytes.Load()
 	rs := newOpBuiltInRegexp().regMap

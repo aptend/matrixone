@@ -1230,6 +1230,15 @@ const (
 // Unicode Alphabetic is general category L plus Nl and Other_Alphabetic.
 const regexp2AlphabeticProperty = `\p{L}\p{Nl}\p{Other_Alphabetic}`
 
+// regexpRE2SpaceClass is regexp2's ECMAScript POSIX space list: it includes
+// NBSP and FEFF but excludes NEL. Keep this scoped to the large-subject path.
+const regexpRE2SpaceClass = `\x{9}-\x{D}\x{20}\x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}-\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}`
+
+// regexpRE2NotSpaceClass is the exact complement over RE2's rune domain.
+const regexpRE2NotSpaceClass = `\x{0}-\x{8}\x{E}-\x{1F}\x{21}-\x{9F}\x{A1}-\x{167F}\x{1681}-\x{1FFF}` +
+	`\x{200B}-\x{2027}\x{202A}-\x{202E}\x{2030}-\x{205E}\x{2060}-\x{2FFF}` +
+	`\x{3001}-\x{FEFE}\x{FF00}-\x{10FFFF}`
+
 // regexp2UnicodePosixToken recognizes only the target POSIX tokens. Other
 // names retain their existing engine behavior.
 func regexp2UnicodePosixToken(pattern string, start int) (regexp2UnicodePosixKind, int, bool) {
@@ -1318,7 +1327,14 @@ func translateRegexp2CharClassForRE2(
 				continue
 			}
 			if tokenEnd, ok := regexp2ClassTokenEnd(pattern, i); ok && tokenEnd <= bodyEnd {
-				body.WriteString(pattern[i:tokenEnd])
+				switch {
+				case largeSubjectRE2 && pattern[i:tokenEnd] == `[:space:]`:
+					body.WriteString(regexpRE2SpaceClass)
+				case largeSubjectRE2 && pattern[i:tokenEnd] == `[:^space:]`:
+					body.WriteString(regexpRE2NotSpaceClass)
+				default:
+					body.WriteString(pattern[i:tokenEnd])
+				}
 				i = tokenEnd
 				continue
 			}

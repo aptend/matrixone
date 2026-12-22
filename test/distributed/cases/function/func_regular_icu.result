@@ -356,6 +356,35 @@ SELECT REGEXP_LIKE(' 1', @regexp_posix_boundary_pattern) AS ordinary_ascii_nonwo
 REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), ' 1'), @regexp_posix_boundary_pattern) AS large_ascii_nonword;
 ➤ ordinary_ascii_nonword[-6,8,0]  ¦  large_ascii_nonword[-6,8,0]  𝄀
 1  ¦  1
+SET @regexp_posix_space_pattern = '[[:space:]][[:digit:]]$';
+SELECT REGEXP_LIKE(' 1', @regexp_posix_space_pattern) AS ordinary_ascii,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), ' 1'), @regexp_posix_space_pattern) AS large_ascii;
+➤ ordinary_ascii[-6,8,0]  ¦  large_ascii[-6,8,0]  𝄀
+1  ¦  1
+SELECT REGEXP_LIKE(CONCAT(CONVERT(UNHEX('C2A0') USING utf8mb4), '1'), @regexp_posix_space_pattern) AS ordinary_nbsp,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), CONVERT(UNHEX('C2A0') USING utf8mb4), '1'), @regexp_posix_space_pattern) AS large_nbsp;
+➤ ordinary_nbsp[-6,8,0]  ¦  large_nbsp[-6,8,0]  𝄀
+1  ¦  1
+SELECT REGEXP_LIKE('x1', @regexp_posix_space_pattern) AS ordinary_nonspace,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), 'x1'), @regexp_posix_space_pattern) AS large_nonspace;
+➤ ordinary_nonspace[-6,8,0]  ¦  large_nonspace[-6,8,0]  𝄀
+0  ¦  0
+SELECT REGEXP_LIKE(CONCAT(CONVERT(UNHEX('C285') USING utf8mb4), '1'), @regexp_posix_space_pattern) AS ordinary_nel,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), CONVERT(UNHEX('C285') USING utf8mb4), '1'), @regexp_posix_space_pattern) AS large_nel;
+➤ ordinary_nel[-6,8,0]  ¦  large_nel[-6,8,0]  𝄀
+0  ¦  0
+SELECT REGEXP_LIKE(CONCAT(CONVERT(UNHEX('EFBBBF') USING utf8mb4), '1'), @regexp_posix_space_pattern) AS ordinary_feff,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), CONVERT(UNHEX('EFBBBF') USING utf8mb4), '1'), @regexp_posix_space_pattern) AS large_feff;
+➤ ordinary_feff[-6,8,0]  ¦  large_feff[-6,8,0]  𝄀
+1  ¦  1
+SELECT REGEXP_LIKE(CONVERT(UNHEX('C2A0') USING utf8mb4), '[^[:space:][:digit:]]$') AS ordinary_negated_nbsp,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), CONVERT(UNHEX('C2A0') USING utf8mb4)), '[^[:space:][:digit:]]$') AS large_negated_nbsp;
+➤ ordinary_negated_nbsp[-6,8,0]  ¦  large_negated_nbsp[-6,8,0]  𝄀
+0  ¦  0
+SELECT REGEXP_LIKE(CONCAT(CONVERT(UNHEX('C2A0') USING utf8mb4), '1'), '[[:^space:]][[:digit:]]$') AS ordinary_inner_negated_nbsp,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), CONVERT(UNHEX('C2A0') USING utf8mb4), '1'), '[[:^space:]][[:digit:]]$') AS large_inner_negated_nbsp;
+➤ ordinary_inner_negated_nbsp[-6,8,0]  ¦  large_inner_negated_nbsp[-6,8,0]  𝄀
+0  ¦  0
 PREPARE regexp_posix_large_rebind FROM 'SELECT REGEXP_LIKE(?, ?) AS large_prepared';
 SET @regexp_posix_large_pattern = '[[:alpha:]]$';
 EXECUTE regexp_posix_large_rebind USING @large_posix_alpha, @regexp_posix_large_pattern;

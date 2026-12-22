@@ -2376,7 +2376,15 @@ func buildRE2MatcherForKey(key regexpCacheKey, expand bool) (*regexp.Regexp, *sy
 			}
 		}
 	}
-	reg, err := regexp.CompileWithLineMode(expression, lineMode)
+	var reg *regexp.Regexp
+	var err error
+	if key.largeSubjectRE2 {
+		// The ordinary-size compatibility path uses Unicode word classification;
+		// subject size must not change \b or \B semantics.
+		reg, err = regexp.CompileWithLineModeAndUnicodeWordBoundary(expression, lineMode)
+	} else {
+		reg, err = regexp.CompileWithLineMode(expression, lineMode)
+	}
 	if err != nil {
 		return nil, nil, expanded, err
 	}

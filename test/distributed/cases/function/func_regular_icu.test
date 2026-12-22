@@ -266,6 +266,15 @@ SELECT REGEXP_INSTR(@large_posix_digit, '[[:digit:]]$', 1048577, 1, 0) AS large_
 SELECT REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), ']'), '[][:digit:]]$') AS large_literal_bracket,
        REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), ']'), '[\][:digit:]]$') AS large_escaped_bracket,
        REGEXP_LIKE(CONCAT(REPEAT(X'78', 1048576), X'31'), _binary '[[:digit:]]$') AS large_binary_control;
+
+# Word boundaries retain the ordinary route's Unicode semantics on large text.
+SET @regexp_posix_boundary_pattern = '\\b[[:digit:]]$';
+SELECT REGEXP_LIKE('é1', @regexp_posix_boundary_pattern) AS ordinary_unicode_word,
+       REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), 'é1'), @regexp_posix_boundary_pattern) AS large_unicode_word;
+SELECT REGEXP_LIKE('A1', @regexp_posix_boundary_pattern) AS ordinary_ascii_word,
+       REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), 'A1'), @regexp_posix_boundary_pattern) AS large_ascii_word;
+SELECT REGEXP_LIKE(' 1', @regexp_posix_boundary_pattern) AS ordinary_ascii_nonword,
+       REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), ' 1'), @regexp_posix_boundary_pattern) AS large_ascii_nonword;
 PREPARE regexp_posix_large_rebind FROM 'SELECT REGEXP_LIKE(?, ?) AS large_prepared';
 SET @regexp_posix_large_pattern = '[[:alpha:]]$';
 EXECUTE regexp_posix_large_rebind USING @large_posix_alpha, @regexp_posix_large_pattern;

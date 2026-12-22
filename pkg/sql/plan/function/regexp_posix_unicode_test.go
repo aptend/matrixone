@@ -536,6 +536,37 @@ func TestRegexpPosixUnicodeUngreedyOptional(t *testing.T) {
 	require.Equal(t, beforeActiveBytes, regexp2ActiveSubjectBytes.Load())
 }
 
+func TestRegexpPosixUnicodeWordBoundaryAcrossSubjectSizes(t *testing.T) {
+	beforeActiveBytes := regexp2ActiveSubjectBytes.Load()
+	rs := newOpBuiltInRegexp().regMap
+	const pattern = `\b[[:digit:]]$`
+
+	for _, tc := range []struct {
+		name   string
+		suffix string
+		want   bool
+	}{
+		{name: "unicode_letter_digit", suffix: "é1", want: false},
+		{name: "ascii_letter_digit", suffix: "A1", want: false},
+		{name: "ascii_space_digit", suffix: " 1", want: true},
+	} {
+		t.Run(tc.name+"_ordinary", func(t *testing.T) {
+			require.False(t, useLargeSubjectRE2ForUnicodePOSIX(pattern, tc.suffix, false))
+			got, err := rs.regularMatchWithPureMatchType(pattern, tc.suffix, false, "")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+		t.Run(tc.name+"_large", func(t *testing.T) {
+			subject := strings.Repeat("x", regexp2MaxSubjectBytes) + tc.suffix
+			require.True(t, useLargeSubjectRE2ForUnicodePOSIX(pattern, subject, false))
+			got, err := rs.regularMatchWithPureMatchType(pattern, subject, false, "")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+	require.Equal(t, beforeActiveBytes, regexp2ActiveSubjectBytes.Load())
+}
+
 func TestRegexpPosixUnicodeLargeSubject(t *testing.T) {
 	beforeActiveBytes := regexp2ActiveSubjectBytes.Load()
 	rs := newOpBuiltInRegexp().regMap

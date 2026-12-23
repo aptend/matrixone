@@ -385,6 +385,56 @@ SELECT REGEXP_LIKE(CONCAT(CONVERT(UNHEX('C2A0') USING utf8mb4), '1'), '[[:^space
 REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), CONVERT(UNHEX('C2A0') USING utf8mb4), '1'), '[[:^space:]][[:digit:]]$') AS large_inner_negated_nbsp;
 ➤ ordinary_inner_negated_nbsp[-6,8,0]  ¦  large_inner_negated_nbsp[-6,8,0]  𝄀
 0  ¦  0
+SET @regexp_posix_case_pattern = '[[:^upper:]][[:digit:]]$';
+SELECT REGEXP_LIKE('a1', @regexp_posix_case_pattern, 'i') AS ordinary_lower,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), 'a1'), @regexp_posix_case_pattern, 'i') AS large_lower,
+REGEXP_LIKE('A1', @regexp_posix_case_pattern, 'i') AS ordinary_upper,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), 'A1'), @regexp_posix_case_pattern, 'i') AS large_upper;
+➤ ordinary_lower[-6,8,0]  ¦  large_lower[-6,8,0]  ¦  ordinary_upper[-6,8,0]  ¦  large_upper[-6,8,0]  𝄀
+0  ¦  0  ¦  0  ¦  0
+SELECT REGEXP_LIKE('!1', @regexp_posix_case_pattern, 'i') AS ordinary_punctuation,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), '!1'), @regexp_posix_case_pattern, 'i') AS large_punctuation,
+REGEXP_LIKE('a1', @regexp_posix_case_pattern, 'c') AS ordinary_sensitive_lower,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), 'a1'), @regexp_posix_case_pattern, 'c') AS large_sensitive_lower,
+REGEXP_LIKE('A1', @regexp_posix_case_pattern, 'c') AS ordinary_sensitive_upper,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), 'A1'), @regexp_posix_case_pattern, 'c') AS large_sensitive_upper;
+➤ ordinary_punctuation[-6,8,0]  ¦  large_punctuation[-6,8,0]  ¦  ordinary_sensitive_lower[-6,8,0]  ¦  large_sensitive_lower[-6,8,0]  ¦  ordinary_sensitive_upper[-6,8,0]  ¦  large_sensitive_upper[-6,8,0]  𝄀
+1  ¦  1  ¦  1  ¦  1  ¦  0  ¦  0
+SELECT REGEXP_LIKE(CONCAT(CONVERT(UNHEX('E284AA') USING utf8mb4), '1'), @regexp_posix_case_pattern, 'i') AS ordinary_kelvin,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), CONVERT(UNHEX('E284AA') USING utf8mb4), '1'), @regexp_posix_case_pattern, 'i') AS large_kelvin,
+REGEXP_LIKE(CONCAT(CONVERT(UNHEX('C5BF') USING utf8mb4), '1'), @regexp_posix_case_pattern, 'i') AS ordinary_long_s,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), CONVERT(UNHEX('C5BF') USING utf8mb4), '1'), @regexp_posix_case_pattern, 'i') AS large_long_s,
+REGEXP_LIKE('é1', @regexp_posix_case_pattern, 'i') AS ordinary_unicode_control,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), 'é1'), @regexp_posix_case_pattern, 'i') AS large_unicode_control;
+➤ ordinary_kelvin[-6,8,0]  ¦  large_kelvin[-6,8,0]  ¦  ordinary_long_s[-6,8,0]  ¦  large_long_s[-6,8,0]  ¦  ordinary_unicode_control[-6,8,0]  ¦  large_unicode_control[-6,8,0]  𝄀
+0  ¦  0  ¦  0  ¦  0  ¦  1  ¦  1
+SELECT REGEXP_LIKE('a1', '[[:^lower:]][[:digit:]]$', 'i') AS ordinary_inner_lower,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), 'a1'), '[[:^lower:]][[:digit:]]$', 'i') AS large_inner_lower,
+REGEXP_LIKE('a1', '[^[:^upper:]][[:digit:]]$', 'i') AS ordinary_outer_upper,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), 'a1'), '[^[:^upper:]][[:digit:]]$', 'i') AS large_outer_upper;
+➤ ordinary_inner_lower[-6,8,0]  ¦  large_inner_lower[-6,8,0]  ¦  ordinary_outer_upper[-6,8,0]  ¦  large_outer_upper[-6,8,0]  𝄀
+0  ¦  0  ¦  1  ¦  1
+SELECT REGEXP_LIKE('a1', '[x[:^upper:]][[:digit:]]$', 'i') AS ordinary_union,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), 'a1'), '[x[:^upper:]][[:digit:]]$', 'i') AS large_union,
+REGEXP_LIKE('a1', '[[:^upper:][:digit:]][[:digit:]]$', 'i') AS ordinary_mixed,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), 'a1'), '[[:^upper:][:digit:]][[:digit:]]$', 'i') AS large_mixed,
+REGEXP_LIKE('a1', '(?i:(?-i:[[:^upper:]]))[[:digit:]]$', 'i') AS ordinary_scoped_sensitive,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), 'a1'), '(?i:(?-i:[[:^upper:]]))[[:digit:]]$', 'i') AS large_scoped_sensitive;
+➤ ordinary_union[-6,8,0]  ¦  large_union[-6,8,0]  ¦  ordinary_mixed[-6,8,0]  ¦  large_mixed[-6,8,0]  ¦  ordinary_scoped_sensitive[-6,8,0]  ¦  large_scoped_sensitive[-6,8,0]  𝄀
+0  ¦  0  ¦  0  ¦  0  ¦  1  ¦  1
+SELECT REGEXP_SUBSTR('!1', @regexp_posix_case_pattern, 1, 1, 'i') = '!1' AS ordinary_substr,
+REGEXP_SUBSTR(CONCAT(REPEAT('x', 1048576), '!1'), @regexp_posix_case_pattern, 1, 1, 'i') = '!1' AS large_substr,
+REGEXP_REPLACE('a1', @regexp_posix_case_pattern, 'X', 1, 0, 'i') = 'a1' AS ordinary_replace_reject,
+REGEXP_REPLACE(CONCAT(REPEAT('x', 1048576), '!1'), @regexp_posix_case_pattern, 'X', 1, 0, 'i') = CONCAT(REPEAT('x', 1048576), 'X') AS large_replace,
+REGEXP_INSTR('a1', @regexp_posix_case_pattern, 1, 1, 0, 'i') = 0 AS ordinary_instr_reject,
+REGEXP_INSTR(CONCAT(REPEAT('x', 1048576), '!1'), @regexp_posix_case_pattern, 1, 1, 0, 'i') = 1048577 AS large_instr;
+➤ ordinary_substr[-6,8,0]  ¦  large_substr[-6,8,0]  ¦  ordinary_replace_reject[-6,8,0]  ¦  large_replace[-6,8,0]  ¦  ordinary_instr_reject[-6,8,0]  ¦  large_instr[-6,8,0]  𝄀
+1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1
+SELECT REGEXP_LIKE(NULL, @regexp_posix_case_pattern, 'i') IS NULL AS like_null,
+REGEXP_SUBSTR(NULL, @regexp_posix_case_pattern, 1, 1, 'i') IS NULL AS substr_null,
+REGEXP_REPLACE(NULL, @regexp_posix_case_pattern, 'X', 1, 0, 'i') IS NULL AS replace_null;
+➤ like_null[-6,8,0]  ¦  substr_null[-6,8,0]  ¦  replace_null[-6,8,0]  𝄀
+1  ¦  1  ¦  1
 PREPARE regexp_posix_large_rebind FROM 'SELECT REGEXP_LIKE(?, ?) AS large_prepared';
 SET @regexp_posix_large_pattern = '[[:alpha:]]$';
 EXECUTE regexp_posix_large_rebind USING @large_posix_alpha, @regexp_posix_large_pattern;

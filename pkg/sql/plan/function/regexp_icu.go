@@ -1000,10 +1000,7 @@ func translateRegexp2PatternWithGraphemeAndRE2(
 						nextUngreedy = next
 					}
 				}
-				nextCaseInsensitive := caseInsensitive
-				if largeSubjectRE2 {
-					_, nextCaseInsensitive, _, _ = regexpInlineOption(pattern, i, caseInsensitive, 'i')
-				}
+				_, nextCaseInsensitive, _, _ := regexpInlineOption(pattern, i, caseInsensitive, 'i')
 				start := out.Len()
 				out.WriteString(header)
 				if scoped {
@@ -1273,6 +1270,31 @@ func regexp2ClassTokenEnd(pattern string, start int) (int, bool) {
 	return len(pattern), true
 }
 
+func regexp2ClassHasNegatedCaseToken(pattern string, start, end int) bool {
+	for i := start; i < end; {
+		if pattern[i] == '\\' {
+			length := regexpEscapeTokenLen(pattern, i)
+			if i+length > end {
+				length = end - i
+			}
+			i += length
+			continue
+		}
+		if pattern[i] == '[' {
+			if tokenEnd, ok := regexp2ClassTokenEnd(pattern, i); ok && tokenEnd <= end {
+				token := pattern[i:tokenEnd]
+				if token == `[:^upper:]` || token == `[:^lower:]` {
+					return true
+				}
+				i = tokenEnd
+				continue
+			}
+		}
+		i++
+	}
+	return false
+}
+
 func translateRegexp2CharClassForRE2(
 	pattern string,
 	start, end int,
@@ -1290,29 +1312,54 @@ func translateRegexp2CharClassForRE2(
 	if closed {
 		bodyEnd--
 	}
+	foldNegatedCase := !binary && !largeSubjectRE2 && caseInsensitive && closed &&
+		regexp2ClassHasNegatedCaseToken(pattern, bodyStart, bodyEnd)
+	if foldNegatedCase && !outerNegated {
+		switch pattern[bodyStart:bodyEnd] {
+		case `[:^upper:]`:
+			return translateRegexp2NegatedCaseClassForRegexp2(`[[:upper:]]`)
+		case `[:^lower:]`:
+			return translateRegexp2NegatedCaseClassForRegexp2(`[[:lower:]]`)
+		}
+	}
 
 	var body strings.Builder
 	body.Grow(end - start + 64)
 	hasNegatedAlphabetic := false
+	negatedAlphaComplement := ""
 	for i := bodyStart; i < bodyEnd; {
-		if largeSubjectRE2 && body.Len() > regexp2MaxTranslatedPatternBytes {
+		if (largeSubjectRE2 || foldNegatedCase) && body.Len() > regexp2MaxTranslatedPatternBytes {
 			return "", regexp2InvalidInputf("translated regular expression pattern exceeds the maximum supported size of %d bytes", regexp2MaxTranslatedPatternBytes)
 		}
 		if !binary && pattern[i] == '[' {
 			if kind, tokenEnd, ok := regexp2UnicodePosixToken(pattern, i); ok && tokenEnd <= bodyEnd {
 				switch kind {
 				case regexp2UnicodePosixAlpha:
-					if largeSubjectRE2 {
-						body.WriteString(regexpRE2AlphabeticProperty)
+					if largeSubjectRE2 || foldNegatedCase {
+						if err := appendRegexp2TranslatedPart(&body, regexpRE2AlphabeticProperty); err != nil {
+							return "", err
+						}
 					} else {
 						body.WriteString(regexp2AlphabeticProperty)
 					}
+
 				case regexp2UnicodePosixDigit:
 					body.WriteString(`\p{Nd}`)
 				case regexp2UnicodePosixNotDigit:
 					body.WriteString(`\P{Nd}`)
 				case regexp2UnicodePosixNotAlpha:
-					if closed {
+					if foldNegatedCase {
+						if negatedAlphaComplement == "" {
+							complement, err := regexpRE2FoldedComplementClassBody(regexpRE2AlphabeticProperty)
+							if err != nil {
+								return "", err
+							}
+							negatedAlphaComplement = complement
+						}
+						if err := appendRegexp2TranslatedPart(&body, negatedAlphaComplement); err != nil {
+							return "", err
+						}
+					} else if closed {
 						hasNegatedAlphabetic = true
 						// Nd is already in complement(Alphabetic) and disjoint
 						// from Alphabetic. Keep it as a neutral class member
@@ -1328,9 +1375,9 @@ func translateRegexp2CharClassForRE2(
 			}
 			if tokenEnd, ok := regexp2ClassTokenEnd(pattern, i); ok && tokenEnd <= bodyEnd {
 				switch {
-				case largeSubjectRE2 && pattern[i:tokenEnd] == `[:space:]`:
+				case (largeSubjectRE2 || foldNegatedCase) && pattern[i:tokenEnd] == `[:space:]`:
 					body.WriteString(regexpRE2SpaceClass)
-				case largeSubjectRE2 && pattern[i:tokenEnd] == `[:^space:]`:
+				case (largeSubjectRE2 || foldNegatedCase) && pattern[i:tokenEnd] == `[:^space:]`:
 					body.WriteString(regexpRE2NotSpaceClass)
 				default:
 					body.WriteString(pattern[i:tokenEnd])
@@ -1348,7 +1395,22 @@ func translateRegexp2CharClassForRE2(
 		if i+length > bodyEnd {
 			length = bodyEnd - i
 		}
-		if !binary && pattern[i+1] == 'U' && length == 10 {
+		if foldNegatedCase && length == 6 && pattern[i+1] == 'u' {
+			body.WriteString(`\x{`)
+			body.WriteString(pattern[i+2 : i+6])
+			body.WriteByte('}')
+		} else if foldNegatedCase && length == 2 && pattern[i+1] == 'b' {
+			body.WriteString(`\x{8}`)
+		} else if foldNegatedCase && length == 2 && pattern[i+1] == 'e' {
+			body.WriteString(`\x{1B}`)
+		} else if foldNegatedCase && length == 3 && pattern[i+1] == 'c' &&
+			((pattern[i+2] >= 'A' && pattern[i+2] <= 'Z') || (pattern[i+2] >= 'a' && pattern[i+2] <= 'z')) {
+			control := pattern[i+2]
+			if control >= 'a' {
+				control -= 'a' - 'A'
+			}
+			fmt.Fprintf(&body, `\x{%X}`, control-'@')
+		} else if !binary && pattern[i+1] == 'U' && length == 10 {
 			body.WriteString("\\x{")
 			body.WriteString(pattern[i+2 : i+10])
 			body.WriteByte('}')
@@ -1358,6 +1420,12 @@ func translateRegexp2CharClassForRE2(
 		i += length
 	}
 
+	if (largeSubjectRE2 || foldNegatedCase) && body.Len() > regexp2MaxTranslatedPatternBytes {
+		return "", regexp2InvalidInputf("translated regular expression pattern exceeds the maximum supported size of %d bytes", regexp2MaxTranslatedPatternBytes)
+	}
+	if foldNegatedCase {
+		return translateRegexp2FoldedClassForRegexp2(body.String(), outerNegated)
+	}
 	if largeSubjectRE2 && hasNegatedAlphabetic {
 		return translateRegexp2NegatedAlphaClassForRE2(body.String(), outerNegated, caseInsensitive)
 	}
@@ -1430,6 +1498,76 @@ func appendRegexpRE2UnicodeTable(out *strings.Builder, table *unicode.RangeTable
 	}
 }
 
+// translateRegexp2NegatedCaseClassForRegexp2 materializes RE2's folded
+// upper/lower set, then disables case folding while taking its complement.
+// regexp2 otherwise applies its lowercase closure after expanding the
+// inner-negated POSIX token and admits both cases on ordinary subjects.
+func translateRegexp2NegatedCaseClassForRegexp2(class string) (string, error) {
+	expr, err := stdregexpsyntax.Parse(class, stdregexpsyntax.Perl|stdregexpsyntax.FoldCase)
+	if err != nil {
+		return "", err
+	}
+	ranges := regexpRE2ClassRanges(expr)
+	var out strings.Builder
+	out.WriteString(`(?-i:[^`)
+	appendRegexpRE2ClassRanges(&out, ranges)
+	out.WriteString(`])`)
+	return out.String(), nil
+}
+
+// translateRegexp2FoldedClassForRegexp2 resolves the complete class with
+// RE2's fold-then-complement rules and emits an explicit set under disabled
+// case folding. This covers outer negation and unions without asking regexp2
+// to reinterpret any complemented member. The existing output-size limit
+// bounds the rendered ranges.
+func translateRegexp2FoldedClassForRegexp2(body string, outerNegated bool) (string, error) {
+	var class strings.Builder
+	class.WriteByte('[')
+	if outerNegated {
+		class.WriteByte('^')
+	}
+	class.WriteString(body)
+	class.WriteByte(']')
+	expr, err := stdregexpsyntax.Parse(class.String(), stdregexpsyntax.Perl|stdregexpsyntax.FoldCase)
+	if err != nil {
+		return "", err
+	}
+	ranges := regexpRE2ClassRanges(expr)
+	if ranges == nil && expr.Op != stdregexpsyntax.OpCharClass {
+		return "", regexp2InvalidInputf("invalid regular expression character class")
+	}
+	var out strings.Builder
+	out.WriteString(`(?-i:[`)
+	if len(ranges) == 0 {
+		out.WriteString(`^\s\S`)
+	} else {
+		appendRegexpRE2ClassRanges(&out, ranges)
+	}
+	out.WriteString(`])`)
+	return out.String(), nil
+}
+
+func regexpRE2FoldedComplementClassBody(property string) (string, error) {
+	expr, err := stdregexpsyntax.Parse(`[`+property+`]`, stdregexpsyntax.Perl|stdregexpsyntax.FoldCase)
+	if err != nil {
+		return "", err
+	}
+	ranges := subtractRegexpRE2Ranges(
+		[]rune{0, utf8.MaxRune}, regexpRE2ClassRanges(expr))
+	var out strings.Builder
+	appendRegexpRE2ClassRanges(&out, ranges)
+	return out.String(), nil
+}
+
+func appendRegexpRE2ClassRanges(out *strings.Builder, ranges []rune) {
+	for i := 0; i < len(ranges); i += 2 {
+		fmt.Fprintf(out, `\x{%X}`, ranges[i])
+		if ranges[i] != ranges[i+1] {
+			fmt.Fprintf(out, `-\x{%X}`, ranges[i+1])
+		}
+	}
+}
+
 func translateRegexp2NegatedAlphaClassForRE2(body string, outerNegated, caseInsensitive bool) (string, error) {
 	flags := stdregexpsyntax.Perl
 	if caseInsensitive {
@@ -1471,8 +1609,28 @@ func regexpRE2ClassRanges(expr *stdregexpsyntax.Regexp) []rune {
 	case stdregexpsyntax.OpCharClass:
 		return expr.Rune
 	case stdregexpsyntax.OpLiteral:
-		ranges := make([]rune, 0, len(expr.Rune)*2)
+		values := make([]rune, 0, len(expr.Rune)*2)
 		for _, r := range expr.Rune {
+			values = append(values, r)
+			if expr.Flags&stdregexpsyntax.FoldCase != 0 {
+				for folded := unicode.SimpleFold(r); folded != r; folded = unicode.SimpleFold(folded) {
+					values = append(values, folded)
+				}
+			}
+		}
+		sort.Slice(values, func(i, j int) bool { return values[i] < values[j] })
+		ranges := make([]rune, 0, len(values)*2)
+		for _, r := range values {
+			if len(ranges) > 0 {
+				hi := ranges[len(ranges)-1]
+				if r <= hi {
+					continue
+				}
+				if r == hi+1 {
+					ranges[len(ranges)-1] = r
+					continue
+				}
+			}
 			ranges = append(ranges, r, r)
 		}
 		return ranges

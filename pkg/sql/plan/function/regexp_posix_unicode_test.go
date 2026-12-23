@@ -1048,3 +1048,132 @@ func TestRegexpPosixUnicodeFoldedClassCompatibilityEscapes(t *testing.T) {
 	}
 	require.Equal(t, beforeActiveBytes, regexp2ActiveSubjectBytes.Load())
 }
+
+func TestRegexpPosixUnicodeFoldedCaseMembershipAcrossSubjectSizes(t *testing.T) {
+	beforeActiveBytes := regexp2ActiveSubjectBytes.Load()
+	rs := newOpBuiltInRegexp().regMap
+	prefix := strings.Repeat("x", regexp2MaxSubjectBytes)
+	const upper = `[[:upper:]][[:digit:]]$`
+	const lower = `[[:lower:]][[:digit:]]$`
+
+	for _, tc := range []struct {
+		name      string
+		pattern   string
+		suffix    string
+		matchType string
+		want      bool
+	}{
+		{name: "positive_upper_long_s", pattern: upper, suffix: "\u017f1", matchType: "i", want: true},
+		{name: "positive_upper_kelvin", pattern: upper, suffix: "\u212a1", matchType: "i", want: true},
+		{name: "positive_upper_ascii_lower", pattern: upper, suffix: "a1", matchType: "i", want: true},
+		{name: "positive_upper_ascii_upper", pattern: upper, suffix: "A1", matchType: "i", want: true},
+		{name: "positive_upper_punctuation", pattern: upper, suffix: "@1", matchType: "i", want: false},
+		{name: "positive_upper_unicode_nonmember", pattern: upper, suffix: "é1", matchType: "i", want: false},
+		{name: "positive_lower_long_s", pattern: lower, suffix: "\u017f1", matchType: "i", want: true},
+		{name: "positive_lower_kelvin", pattern: lower, suffix: "\u212a1", matchType: "i", want: true},
+		{name: "positive_lower_ascii", pattern: lower, suffix: "a1", matchType: "i", want: true},
+		{name: "outer_upper_long_s", pattern: `[^[:upper:]][[:digit:]]$`, suffix: "\u017f1", matchType: "i", want: false},
+		{name: "outer_upper_punctuation", pattern: `[^[:upper:]][[:digit:]]$`, suffix: "@1", matchType: "i", want: true},
+		{name: "outer_lower_long_s", pattern: `[^[:lower:]][[:digit:]]$`, suffix: "\u017f1", matchType: "i", want: false},
+		{name: "inner_upper_long_s", pattern: `[[:^upper:]][[:digit:]]$`, suffix: "\u017f1", matchType: "i", want: false},
+		{name: "inner_lower_long_s", pattern: `[[:^lower:]][[:digit:]]$`, suffix: "\u017f1", matchType: "i", want: false},
+		{name: "union_upper_long_s", pattern: `[![:upper:]][[:digit:]]$`, suffix: "\u017f1", matchType: "i", want: true},
+		{name: "union_upper_literal", pattern: `[![:upper:]][[:digit:]]$`, suffix: "!1", matchType: "i", want: true},
+		{name: "union_upper_punctuation", pattern: `[![:upper:]][[:digit:]]$`, suffix: "@1", matchType: "i", want: false},
+		{name: "union_lower_long_s", pattern: `[![:lower:]][[:digit:]]$`, suffix: "\u017f1", matchType: "i", want: true},
+		{name: "outer_union_upper_long_s", pattern: `[^![:upper:]][[:digit:]]$`, suffix: "\u017f1", matchType: "i", want: false},
+		{name: "outer_union_upper_punctuation", pattern: `[^![:upper:]][[:digit:]]$`, suffix: "@1", matchType: "i", want: true},
+		{name: "outer_union_upper_literal", pattern: `[^![:upper:]][[:digit:]]$`, suffix: "!1", matchType: "i", want: false},
+		{name: "union_inner_upper_long_s", pattern: `[![:^upper:]][[:digit:]]$`, suffix: "\u017f1", matchType: "i", want: false},
+		{name: "union_inner_upper_punctuation", pattern: `[![:^upper:]][[:digit:]]$`, suffix: "@1", matchType: "i", want: true},
+		{name: "outer_union_inner_lower_long_s", pattern: `[^![:^lower:]][[:digit:]]$`, suffix: "\u017f1", matchType: "i", want: true},
+		{name: "outer_union_inner_lower_punctuation", pattern: `[^![:^lower:]][[:digit:]]$`, suffix: "@1", matchType: "i", want: false},
+		{name: "case_sensitive_upper_long_s", pattern: upper, suffix: "\u017f1", want: false},
+		{name: "case_sensitive_lower_long_s", pattern: lower, suffix: "\u017f1", want: false},
+		{name: "case_sensitive_upper_ascii", pattern: upper, suffix: "A1", want: true},
+		{name: "case_sensitive_lower_ascii", pattern: lower, suffix: "a1", want: true},
+		{name: "case_sensitive_outer_upper_long_s", pattern: `[^[:upper:]][[:digit:]]$`, suffix: "\u017f1", want: true},
+		{name: "case_sensitive_inner_upper_long_s", pattern: `[[:^upper:]][[:digit:]]$`, suffix: "\u017f1", want: true},
+		{name: "multiline_fold_flag", pattern: upper, suffix: "\u017f1", matchType: "im", want: true},
+		{name: "inline_fold", pattern: `(?i)[[:upper:]][[:digit:]]$`, suffix: "\u017f1", want: true},
+		{name: "scoped_fold_enabled", pattern: `(?-i:(?i:[[:upper:]]))[[:digit:]]$`, suffix: "\u017f1", want: true},
+		{name: "scoped_fold_disabled", pattern: `(?i:(?-i:[[:upper:]]))[[:digit:]]$`, suffix: "\u017f1", want: false},
+	} {
+		t.Run(tc.name+"_ordinary", func(t *testing.T) {
+			require.False(t, useLargeSubjectRE2ForUnicodePOSIX(tc.pattern, tc.suffix, false))
+			got, err := rs.regularMatchWithPureMatchType(tc.pattern, tc.suffix, false, tc.matchType)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+		t.Run(tc.name+"_large", func(t *testing.T) {
+			subject := prefix + tc.suffix
+			require.True(t, useLargeSubjectRE2ForUnicodePOSIX(tc.pattern, subject, false))
+			got, err := rs.regularMatchWithPureMatchType(tc.pattern, subject, false, tc.matchType)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	t.Run("threshold_route", func(t *testing.T) {
+		subject := strings.Repeat("x", regexp2MaxSubjectBytes-len("\u017f1")) + "\u017f1"
+		require.Len(t, subject, regexp2MaxSubjectBytes)
+		require.False(t, useLargeSubjectRE2ForUnicodePOSIX(upper, subject, false))
+	})
+
+	t.Run("exact_threshold_backtracking_limit", func(t *testing.T) {
+		subject := strings.Repeat("x", regexp2MaxSubjectBytes-len("a1")) + "a1"
+		_, err := rs.regularMatchWithPureMatchType(upper, subject, false, "i")
+		require.ErrorContains(t, err, "regular expression evaluation exceeds the maximum supported backtracking state")
+	})
+
+	t.Run("consumers_and_cache", func(t *testing.T) {
+		for _, large := range []bool{false, true} {
+			name := "ordinary"
+			subject := "\u017f1"
+			if large {
+				name = "large"
+				subject = prefix + subject
+			}
+			t.Run(name, func(t *testing.T) {
+				matched, got, err := rs.regularSubstrWithMatchType(upper, subject, 1, 1, false, "i")
+				require.NoError(t, err)
+				require.True(t, matched)
+				require.Equal(t, "\u017f1", got)
+				at, err := rs.regularInstrWithMatchType(upper, subject, 1, 1, 0, false, "i")
+				require.NoError(t, err)
+				require.Equal(t, int64(len(subject)-len("\u017f1")+1), at)
+				replaced, err := rs.regularReplaceWithMatchType(upper, subject, "X", 1, 0, false, "i")
+				require.NoError(t, err)
+				require.Equal(t, subject[:len(subject)-len("\u017f1")]+"X", replaced)
+			})
+		}
+		key := regexpCacheKey{pattern: upper, matchType: "i"}
+		matcher := rs.icu[key]
+		require.NotNil(t, matcher)
+		expression := matcher.expression
+		cacheEntries := len(rs.icu)
+		for range 3 {
+			matched, err := rs.regularMatchWithPureMatchType(upper, "\u017f1", false, "i")
+			require.NoError(t, err)
+			require.True(t, matched)
+		}
+		require.Same(t, matcher, rs.icu[key])
+		require.Equal(t, expression, rs.icu[key].expression)
+		require.Len(t, rs.icu, cacheEntries)
+		require.Contains(t, rs.mp, regexpCacheKey{pattern: upper, matchType: "i", largeSubjectRE2: true})
+	})
+
+	t.Run("malformed", func(t *testing.T) {
+		for _, subject := range []string{"\u017f1", prefix + "\u017f1"} {
+			_, err := rs.regularMatchWithPureMatchType(`[[:upper:]`, subject, false, "i")
+			require.Error(t, err)
+		}
+	})
+
+	t.Run("translation", func(t *testing.T) {
+		got, err := translateRegexp2Pattern(`(?i)[[:upper:]][[:digit:]]$`, false)
+		require.NoError(t, err)
+		require.Equal(t, `(?i)(?-i:[\x{41}-\x{5A}\x{61}-\x{7A}\x{17F}\x{212A}])[\p{Nd}]$`, got)
+	})
+	require.Equal(t, beforeActiveBytes, regexp2ActiveSubjectBytes.Load())
+}

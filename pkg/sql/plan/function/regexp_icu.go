@@ -1270,7 +1270,7 @@ func regexp2ClassTokenEnd(pattern string, start int) (int, bool) {
 	return len(pattern), true
 }
 
-func regexp2ClassHasNegatedCaseToken(pattern string, start, end int) bool {
+func regexp2ClassHasCaseToken(pattern string, start, end int) bool {
 	for i := start; i < end; {
 		if pattern[i] == '\\' {
 			length := regexpEscapeTokenLen(pattern, i)
@@ -1283,7 +1283,8 @@ func regexp2ClassHasNegatedCaseToken(pattern string, start, end int) bool {
 		if pattern[i] == '[' {
 			if tokenEnd, ok := regexp2ClassTokenEnd(pattern, i); ok && tokenEnd <= end {
 				token := pattern[i:tokenEnd]
-				if token == `[:^upper:]` || token == `[:^lower:]` {
+				if token == `[:upper:]` || token == `[:lower:]` ||
+					token == `[:^upper:]` || token == `[:^lower:]` {
 					return true
 				}
 				i = tokenEnd
@@ -1312,9 +1313,9 @@ func translateRegexp2CharClassForRE2(
 	if closed {
 		bodyEnd--
 	}
-	foldNegatedCase := !binary && !largeSubjectRE2 && caseInsensitive && closed &&
-		regexp2ClassHasNegatedCaseToken(pattern, bodyStart, bodyEnd)
-	if foldNegatedCase && !outerNegated {
+	foldCaseClass := !binary && !largeSubjectRE2 && caseInsensitive && closed &&
+		regexp2ClassHasCaseToken(pattern, bodyStart, bodyEnd)
+	if foldCaseClass && !outerNegated {
 		switch pattern[bodyStart:bodyEnd] {
 		case `[:^upper:]`:
 			return translateRegexp2NegatedCaseClassForRegexp2(`[[:upper:]]`)
@@ -1328,14 +1329,14 @@ func translateRegexp2CharClassForRE2(
 	hasNegatedAlphabetic := false
 	negatedAlphaComplement := ""
 	for i := bodyStart; i < bodyEnd; {
-		if (largeSubjectRE2 || foldNegatedCase) && body.Len() > regexp2MaxTranslatedPatternBytes {
+		if (largeSubjectRE2 || foldCaseClass) && body.Len() > regexp2MaxTranslatedPatternBytes {
 			return "", regexp2InvalidInputf("translated regular expression pattern exceeds the maximum supported size of %d bytes", regexp2MaxTranslatedPatternBytes)
 		}
 		if !binary && pattern[i] == '[' {
 			if kind, tokenEnd, ok := regexp2UnicodePosixToken(pattern, i); ok && tokenEnd <= bodyEnd {
 				switch kind {
 				case regexp2UnicodePosixAlpha:
-					if largeSubjectRE2 || foldNegatedCase {
+					if largeSubjectRE2 || foldCaseClass {
 						if err := appendRegexp2TranslatedPart(&body, regexpRE2AlphabeticProperty); err != nil {
 							return "", err
 						}
@@ -1348,7 +1349,7 @@ func translateRegexp2CharClassForRE2(
 				case regexp2UnicodePosixNotDigit:
 					body.WriteString(`\P{Nd}`)
 				case regexp2UnicodePosixNotAlpha:
-					if foldNegatedCase {
+					if foldCaseClass {
 						if negatedAlphaComplement == "" {
 							complement, err := regexpRE2FoldedComplementClassBody(regexpRE2AlphabeticProperty)
 							if err != nil {
@@ -1375,9 +1376,9 @@ func translateRegexp2CharClassForRE2(
 			}
 			if tokenEnd, ok := regexp2ClassTokenEnd(pattern, i); ok && tokenEnd <= bodyEnd {
 				switch {
-				case (largeSubjectRE2 || foldNegatedCase) && pattern[i:tokenEnd] == `[:space:]`:
+				case (largeSubjectRE2 || foldCaseClass) && pattern[i:tokenEnd] == `[:space:]`:
 					body.WriteString(regexpRE2SpaceClass)
-				case (largeSubjectRE2 || foldNegatedCase) && pattern[i:tokenEnd] == `[:^space:]`:
+				case (largeSubjectRE2 || foldCaseClass) && pattern[i:tokenEnd] == `[:^space:]`:
 					body.WriteString(regexpRE2NotSpaceClass)
 				default:
 					body.WriteString(pattern[i:tokenEnd])
@@ -1395,15 +1396,15 @@ func translateRegexp2CharClassForRE2(
 		if i+length > bodyEnd {
 			length = bodyEnd - i
 		}
-		if foldNegatedCase && length == 6 && pattern[i+1] == 'u' {
+		if foldCaseClass && length == 6 && pattern[i+1] == 'u' {
 			body.WriteString(`\x{`)
 			body.WriteString(pattern[i+2 : i+6])
 			body.WriteByte('}')
-		} else if foldNegatedCase && length == 2 && pattern[i+1] == 'b' {
+		} else if foldCaseClass && length == 2 && pattern[i+1] == 'b' {
 			body.WriteString(`\x{8}`)
-		} else if foldNegatedCase && length == 2 && pattern[i+1] == 'e' {
+		} else if foldCaseClass && length == 2 && pattern[i+1] == 'e' {
 			body.WriteString(`\x{1B}`)
-		} else if foldNegatedCase && length == 3 && pattern[i+1] == 'c' &&
+		} else if foldCaseClass && length == 3 && pattern[i+1] == 'c' &&
 			((pattern[i+2] >= 'A' && pattern[i+2] <= 'Z') || (pattern[i+2] >= 'a' && pattern[i+2] <= 'z')) {
 			control := pattern[i+2]
 			if control >= 'a' {
@@ -1420,10 +1421,10 @@ func translateRegexp2CharClassForRE2(
 		i += length
 	}
 
-	if (largeSubjectRE2 || foldNegatedCase) && body.Len() > regexp2MaxTranslatedPatternBytes {
+	if (largeSubjectRE2 || foldCaseClass) && body.Len() > regexp2MaxTranslatedPatternBytes {
 		return "", regexp2InvalidInputf("translated regular expression pattern exceeds the maximum supported size of %d bytes", regexp2MaxTranslatedPatternBytes)
 	}
-	if foldNegatedCase {
+	if foldCaseClass {
 		return translateRegexp2FoldedClassForRegexp2(body.String(), outerNegated)
 	}
 	if largeSubjectRE2 && hasNegatedAlphabetic {

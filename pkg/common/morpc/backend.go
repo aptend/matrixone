@@ -107,6 +107,8 @@ func WithBackendConnectAttemptTimeout(timeout time.Duration) BackendOption {
 	}
 }
 
+const connectRetryTick = 200 * time.Millisecond
+
 // WithBackendInitialDialTimeout reserves a retry after one backoff tick when
 // creating a backend if the budget fits two such attempts. An initial cap
 // equal to the per-attempt cap still requests the short first backoff.
@@ -226,6 +228,7 @@ type remoteBackend struct {
 		connectTimeout        time.Duration
 		connectAttemptTimeout time.Duration
 		initialDialTimeout    time.Duration
+		fastExpansionProbe    bool
 		connectNow            func() time.Time
 		connectWait           func(context.Context, time.Duration) error
 		bufferSize            int
@@ -1284,7 +1287,7 @@ func (rb *remoteBackend) resetConn(phase connectPhase) error {
 	}()
 
 	wait := time.Second
-	sleep := time.Millisecond * 200
+	sleep := connectRetryTick
 	for attempt := 1; ; attempt++ {
 		if !rb.running() {
 			return backendClosed
@@ -1310,6 +1313,9 @@ func (rb *remoteBackend) resetConn(phase connectPhase) error {
 		if limit := rb.options.initialDialTimeout; phase == initialConnect && attempt == 1 &&
 			limit > 0 && limit <= attemptTimeout && limit <= (remaining-sleep)/2 {
 			attemptTimeout = limit
+			if rb.options.fastExpansionProbe {
+				attemptTimeout = min(attemptTimeout, connectRetryTick)
+			}
 			retryWait = sleep
 		}
 		err := rb.conn.Connect(rb.remote, attemptTimeout)

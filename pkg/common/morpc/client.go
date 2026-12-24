@@ -1335,13 +1335,14 @@ func (c *client) createBackendForClaimedState(
 	// to factory I/O. Queue residence before this transition must not consume a
 	// peer-health timeout.
 	state.markStarted()
-	fullDial := state.generation.connectTimedOut
+	dial := state.generation.initialDialOption(c.options.parallelStreamExpansion && len(c.mu.backends[backend]) > 0)
 	c.mu.Unlock()
 	defer c.backendCreate.Done()
 
 	// Perform factory I/O outside the client lock.
-	b, err := c.doCreate(state.ctx, backend, fullDial)
-	state.markCompleted(time.Now())
+	b, err := c.doCreate(state.ctx, backend, dial)
+	finished := time.Now()
+	state.markCompleted(finished)
 
 	// Re-acquire lock to add to pool, validating limits again.
 	c.mu.Lock()
@@ -1395,6 +1396,7 @@ func (c *client) createBackendForClaimedState(
 	// Add to pool with proper bookkeeping (same as existing creation path)
 	c.mu.backends[backend] = append(c.mu.backends[backend], b)
 	state.generation.connectTimedOut = false
+	state.generation.fastDial = finished.Sub(state.startedAt) < connectRetryTick
 	// Waiters share the head. If its companion won, invalidate the busy
 	// pool snapshot and let them select the new backend through normal admission.
 	if head := c.mu.creating[backend]; head != state {
@@ -1431,6 +1433,24 @@ type backendGeneration struct {
 	// Protected by c.mu. Suppress the optional first-dial split for this
 	// remote after budget exhaustion until a backend is published or reset.
 	connectTimedOut bool
+	fastDial        bool // last published factory call completed within one retry tick
+}
+
+// Independent exclusive connections share the caller's overall wait budget.
+// After a fast publication, limit just the expansion's first probe: several
+// lost dials in succession would otherwise each cost the full attempt timeout.
+// Later attempts still use their configured cap. Called with c.mu held.
+func (g *backendGeneration) initialDialOption(expanding bool) BackendOption {
+	if g.connectTimedOut {
+		// Preserve recovery for slow peers after exhausting the connect budget.
+		return WithBackendInitialDialTimeout(0)
+	}
+	if expanding && g.fastDial {
+		return func(rb *remoteBackend) {
+			rb.options.fastExpansionProbe = true
+		}
+	}
+	return nil
 }
 
 type backendCreateState struct {
@@ -1917,7 +1937,7 @@ func (c *client) createBackendLocked(ctx context.Context, backend string) (Backe
 		return nil, moerr.NewBackendClosedNoCtx()
 	}
 
-	b, err := c.doCreate(ctx, backend, false)
+	b, err := c.doCreate(ctx, backend, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1932,14 +1952,12 @@ func (c *client) createBackendLocked(ctx context.Context, backend string) (Backe
 	return b, nil
 }
 
-func (c *client) doCreate(ctx context.Context, backend string, fullDial bool) (Backend, error) {
+func (c *client) doCreate(ctx context.Context, backend string, dial BackendOption) (Backend, error) {
 	var b Backend
 	var err error
 	opts := []BackendOption{WithBackendMetrics(c.metrics)}
-	if fullDial {
-		// Override only the first-dial cap. Explicit per-attempt and total
-		// timeouts still apply, including any shorter caller configuration.
-		opts = append(opts, WithBackendInitialDialTimeout(0))
+	if dial != nil {
+		opts = append(opts, dial)
 	}
 	if factory, ok := c.factory.(ContextBackendFactory); ok {
 		b, err = factory.CreateWithContext(ctx, backend, opts...)

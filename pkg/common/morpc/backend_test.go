@@ -2865,6 +2865,31 @@ func TestBackendInitialDialRecoveryAfterTimeout(t *testing.T) {
 	create("other", split, true)
 }
 
+func TestExpansionProbeBudget(t *testing.T) {
+	// Fast-path evidence is per peer, and never enables a split the original
+	// budget could not afford. A retry still has the full per-attempt cap.
+	const ms = time.Millisecond
+	fast := &backendGeneration{fastDial: true}
+	require.Nil(t, fast.initialDialOption(false))
+	require.Nil(t, (&backendGeneration{}).initialDialOption(true))
+	probe := fast.initialDialOption(true)
+	limit := WithBackendConnectAttemptTimeout(time.Second)
+	for _, tc := range []struct {
+		total, first time.Duration
+		want         []time.Duration
+	}{
+		{5 * time.Second, time.Second, []time.Duration{200 * ms, time.Second}},
+		{5 * time.Second, 100 * ms, []time.Duration{100 * ms, time.Second}},
+		{5 * time.Second, 0, []time.Duration{time.Second, time.Second}},
+		{2 * time.Second, time.Second, []time.Duration{time.Second}},
+	} {
+		rb, conn, _ := newConnectTimeoutTestBackend(t, 0, 1, limit,
+			WithBackendConnectTimeout(tc.total), WithBackendInitialDialTimeout(tc.first), probe)
+		_ = rb.resetConn(initialConnect)
+		require.Equal(t, tc.want, conn.connectTimeouts())
+	}
+}
+
 func TestBackendInitialDialFailureLogs(t *testing.T) {
 	core, logs := observer.New(zap.ErrorLevel)
 	rb, _, _ := newConnectTimeoutTestBackend(t, 0, 2,

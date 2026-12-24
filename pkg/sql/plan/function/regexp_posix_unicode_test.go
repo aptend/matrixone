@@ -1177,3 +1177,147 @@ func TestRegexpPosixUnicodeFoldedCaseMembershipAcrossSubjectSizes(t *testing.T) 
 	})
 	require.Equal(t, beforeActiveBytes, regexp2ActiveSubjectBytes.Load())
 }
+
+func TestRegexpPosixUnicodeFoldedNamedClassMembershipAcrossSubjectSizes(t *testing.T) {
+	beforeActiveBytes := regexp2ActiveSubjectBytes.Load()
+	rs := newOpBuiltInRegexp().regMap
+	prefix := strings.Repeat("x", regexp2MaxSubjectBytes)
+	runBoth := func(name, pattern, suffix, matchType string, want bool) {
+		t.Run(name+"_ordinary", func(t *testing.T) {
+			require.False(t, useLargeSubjectRE2ForUnicodePOSIX(pattern, suffix, false))
+			got, err := rs.regularMatchWithPureMatchType(pattern, suffix, false, matchType)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+		t.Run(name+"_large", func(t *testing.T) {
+			subject := prefix + suffix
+			require.True(t, useLargeSubjectRE2ForUnicodePOSIX(pattern, subject, false))
+			got, err := rs.regularMatchWithPureMatchType(pattern, subject, false, matchType)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
+
+	classes := []struct {
+		name              string
+		punctuationMember bool
+	}{
+		{name: "alnum", punctuationMember: false},
+		{name: "word", punctuationMember: false},
+		{name: "ascii", punctuationMember: true},
+		{name: "graph", punctuationMember: true},
+		{name: "print", punctuationMember: true},
+	}
+	for _, class := range classes {
+		positive := `[[:` + class.name + `:]][[:digit:]]$`
+		innerNegated := `[[:^` + class.name + `:]][[:digit:]]$`
+		outerNegated := `[^[:` + class.name + `:]][[:digit:]]$`
+		union := `[![:` + class.name + `:]][[:digit:]]$`
+		unionInnerNegated := `[![:^` + class.name + `:]][[:digit:]]$`
+		outerUnion := `[^![:` + class.name + `:]][[:digit:]]$`
+		outerUnionInnerNegated := `[^![:^` + class.name + `:]][[:digit:]]$`
+		for _, tc := range []struct {
+			name    string
+			pattern string
+			want    bool
+		}{
+			{name: "positive", pattern: positive, want: true},
+			{name: "inner_negated", pattern: innerNegated, want: false},
+			{name: "outer_negated", pattern: outerNegated, want: false},
+			{name: "union", pattern: union, want: true},
+			{name: "union_inner_negated", pattern: unionInnerNegated, want: false},
+			{name: "outer_union", pattern: outerUnion, want: false},
+			{name: "outer_union_inner_negated", pattern: outerUnionInnerNegated, want: true},
+		} {
+			runBoth(class.name+"_"+tc.name+"_long_s", tc.pattern, "\u017f1", "i", tc.want)
+		}
+		runBoth(class.name+"_positive_kelvin", positive, "\u212a1", "i", true)
+		runBoth(class.name+"_positive_unicode_nonmember", positive, "é1", "i", false)
+		runBoth(class.name+"_positive_punctuation", positive, "@1", "i", class.punctuationMember)
+		runBoth(class.name+"_inner_negated_punctuation", innerNegated, "@1", "i", !class.punctuationMember)
+		runBoth(class.name+"_outer_negated_punctuation", outerNegated, "@1", "i", !class.punctuationMember)
+		runBoth(class.name+"_case_sensitive_long_s", positive, "\u017f1", "", false)
+		runBoth(class.name+"_case_sensitive_inner_negated_long_s", innerNegated, "\u017f1", "", true)
+		runBoth(class.name+"_case_sensitive_outer_negated_long_s", outerNegated, "\u017f1", "", true)
+		t.Run(class.name+"_binary_long_s", func(t *testing.T) {
+			got, err := rs.regularMatchWithPureMatchType(positive, "\u017f1", true, "i")
+			require.NoError(t, err)
+			require.False(t, got)
+		})
+	}
+
+	runBoth("word_underscore", `[[:word:]][[:digit:]]$`, "_1", "i", true)
+	runBoth("ascii_space", `[[:ascii:]][[:digit:]]$`, " 1", "i", true)
+	runBoth("graph_space", `[[:graph:]][[:digit:]]$`, " 1", "i", false)
+	runBoth("print_space", `[[:print:]][[:digit:]]$`, " 1", "i", true)
+	runBoth("graph_tab", `[[:graph:]][[:digit:]]$`, "\t1", "i", false)
+	runBoth("print_tab", `[[:print:]][[:digit:]]$`, "\t1", "i", false)
+	runBoth("unicode_alpha_digit", `[[:alpha:]][[:digit:]]$`, "é１", "i", true)
+	runBoth("space_nbsp_control", `[[:space:]][[:digit:]]$`, "\u00a01", "i", true)
+	runBoth("upper_long_s_control", `[[:upper:]][[:digit:]]$`, "\u017f1", "i", true)
+	runBoth("lower_long_s_control", `[[:lower:]][[:digit:]]$`, "\u017f1", "i", true)
+
+	const alnum = `[[:alnum:]][[:digit:]]$`
+	t.Run("consumers_and_cache", func(t *testing.T) {
+		for _, large := range []bool{false, true} {
+			name := "ordinary"
+			subject := "\u017f1"
+			if large {
+				name = "large"
+				subject = prefix + subject
+			}
+			t.Run(name, func(t *testing.T) {
+				matched, got, err := rs.regularSubstrWithMatchType(alnum, subject, 1, 1, false, "i")
+				require.NoError(t, err)
+				require.True(t, matched)
+				require.Equal(t, "\u017f1", got)
+				at, err := rs.regularInstrWithMatchType(alnum, subject, 1, 1, 0, false, "i")
+				require.NoError(t, err)
+				require.Equal(t, int64(len(subject)-len("\u017f1")+1), at)
+				replaced, err := rs.regularReplaceWithMatchType(alnum, subject, "X", 1, 0, false, "i")
+				require.NoError(t, err)
+				require.Equal(t, subject[:len(subject)-len("\u017f1")]+"X", replaced)
+			})
+		}
+		key := regexpCacheKey{pattern: alnum, matchType: "i"}
+		matcher := rs.icu[key]
+		require.NotNil(t, matcher)
+		expression := matcher.expression
+		cacheEntries := len(rs.icu)
+		for range 3 {
+			matched, err := rs.regularMatchWithPureMatchType(alnum, "\u017f1", false, "i")
+			require.NoError(t, err)
+			require.True(t, matched)
+		}
+		require.Same(t, matcher, rs.icu[key])
+		require.Equal(t, expression, rs.icu[key].expression)
+		require.Len(t, rs.icu, cacheEntries)
+		require.Contains(t, rs.mp, regexpCacheKey{pattern: alnum, matchType: "i", largeSubjectRE2: true})
+	})
+
+	t.Run("malformed", func(t *testing.T) {
+		for _, class := range classes {
+			pattern := `[[:` + class.name + `:]`
+			for _, subject := range []string{"\u017f1", prefix + "\u017f1"} {
+				_, err := rs.regularMatchWithPureMatchType(pattern, subject, false, "i")
+				require.Error(t, err)
+			}
+		}
+	})
+
+	t.Run("bounded_repeated_members", func(t *testing.T) {
+		for _, class := range classes {
+			pattern := `(?i)[` + strings.Repeat(`[:`+class.name+`:]`, 32) + `]`
+			got, err := translateRegexp2Pattern(pattern, false)
+			require.NoError(t, err)
+			require.LessOrEqual(t, len(got), regexp2MaxTranslatedPatternBytes)
+		}
+	})
+
+	t.Run("translation", func(t *testing.T) {
+		got, err := translateRegexp2Pattern(`(?i)[[:alnum:]][[:digit:]]$`, false)
+		require.NoError(t, err)
+		require.Equal(t, `(?i)(?-i:[\x{30}-\x{39}\x{41}-\x{5A}\x{61}-\x{7A}\x{17F}\x{212A}])[\p{Nd}]$`, got)
+	})
+	require.Equal(t, beforeActiveBytes, regexp2ActiveSubjectBytes.Load())
+}

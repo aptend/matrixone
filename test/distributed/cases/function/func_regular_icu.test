@@ -329,6 +329,53 @@ SELECT REGEXP_SUBSTR('!1', @regexp_posix_case_pattern, 1, 1, 'i') = '!1' AS ordi
 SELECT REGEXP_LIKE(NULL, @regexp_posix_case_pattern, 'i') IS NULL AS like_null,
        REGEXP_SUBSTR(NULL, @regexp_posix_case_pattern, 1, 1, 'i') IS NULL AS substr_null,
        REGEXP_REPLACE(NULL, @regexp_posix_case_pattern, 'X', 1, 0, 'i') IS NULL AS replace_null;
+# ASCII-range POSIX classes fold before complement on ordinary and large subjects.
+SET @regexp_posix_long_s = CONCAT(CONVERT(UNHEX('C5BF') USING utf8mb4), '1');
+SET @regexp_posix_large_long_s = CONCAT(REPEAT('x', 1048576), @regexp_posix_long_s);
+SELECT REGEXP_LIKE(@regexp_posix_long_s, '[[:alnum:]][[:digit:]]$', 'i') AS ordinary_alnum,
+       REGEXP_LIKE(@regexp_posix_large_long_s, '[[:alnum:]][[:digit:]]$', 'i') AS large_alnum,
+       REGEXP_LIKE(@regexp_posix_long_s, '[[:word:]][[:digit:]]$', 'i') AS ordinary_word,
+       REGEXP_LIKE(@regexp_posix_large_long_s, '[[:word:]][[:digit:]]$', 'i') AS large_word,
+       REGEXP_LIKE(@regexp_posix_long_s, '[[:ascii:]][[:digit:]]$', 'i') AS ordinary_ascii,
+       REGEXP_LIKE(@regexp_posix_large_long_s, '[[:ascii:]][[:digit:]]$', 'i') AS large_ascii,
+       REGEXP_LIKE(@regexp_posix_long_s, '[[:graph:]][[:digit:]]$', 'i') AS ordinary_graph,
+       REGEXP_LIKE(@regexp_posix_large_long_s, '[[:graph:]][[:digit:]]$', 'i') AS large_graph,
+       REGEXP_LIKE(@regexp_posix_long_s, '[[:print:]][[:digit:]]$', 'i') AS ordinary_print,
+       REGEXP_LIKE(@regexp_posix_large_long_s, '[[:print:]][[:digit:]]$', 'i') AS large_print;
+SELECT REGEXP_LIKE(@regexp_posix_long_s, '[[:^alnum:]][[:digit:]]$', 'i') AS ordinary_alnum_inner,
+       REGEXP_LIKE(@regexp_posix_large_long_s, '[[:^alnum:]][[:digit:]]$', 'i') AS large_alnum_inner,
+       REGEXP_LIKE(@regexp_posix_long_s, '[^[:word:]][[:digit:]]$', 'i') AS ordinary_word_outer,
+       REGEXP_LIKE(@regexp_posix_large_long_s, '[^[:word:]][[:digit:]]$', 'i') AS large_word_outer,
+       REGEXP_LIKE(@regexp_posix_long_s, '[[:^ascii:]][[:digit:]]$', 'i') AS ordinary_ascii_inner,
+       REGEXP_LIKE(@regexp_posix_large_long_s, '[[:^ascii:]][[:digit:]]$', 'i') AS large_ascii_inner,
+       REGEXP_LIKE(@regexp_posix_long_s, '[^[:graph:]][[:digit:]]$', 'i') AS ordinary_graph_outer,
+       REGEXP_LIKE(@regexp_posix_large_long_s, '[^[:graph:]][[:digit:]]$', 'i') AS large_graph_outer,
+       REGEXP_LIKE(@regexp_posix_long_s, '[[:^print:]][[:digit:]]$', 'i') AS ordinary_print_inner,
+       REGEXP_LIKE(@regexp_posix_large_long_s, '[[:^print:]][[:digit:]]$', 'i') AS large_print_inner;
+SELECT REGEXP_LIKE(@regexp_posix_long_s, '[![:alnum:]][[:digit:]]$', 'i') AS ordinary_alnum_union,
+       REGEXP_LIKE(@regexp_posix_large_long_s, '[![:alnum:]][[:digit:]]$', 'i') AS large_alnum_union,
+       REGEXP_LIKE(@regexp_posix_long_s, '[![:word:]][[:digit:]]$', 'i') AS ordinary_word_union,
+       REGEXP_LIKE(@regexp_posix_large_long_s, '[![:word:]][[:digit:]]$', 'i') AS large_word_union,
+       REGEXP_LIKE(@regexp_posix_long_s, '[![:ascii:]][[:digit:]]$', 'i') AS ordinary_ascii_union,
+       REGEXP_LIKE(@regexp_posix_large_long_s, '[![:ascii:]][[:digit:]]$', 'i') AS large_ascii_union,
+       REGEXP_LIKE(@regexp_posix_long_s, '[![:graph:]][[:digit:]]$', 'i') AS ordinary_graph_union,
+       REGEXP_LIKE(@regexp_posix_large_long_s, '[![:graph:]][[:digit:]]$', 'i') AS large_graph_union,
+       REGEXP_LIKE(@regexp_posix_long_s, '[![:print:]][[:digit:]]$', 'i') AS ordinary_print_union,
+       REGEXP_LIKE(@regexp_posix_large_long_s, '[![:print:]][[:digit:]]$', 'i') AS large_print_union;
+SELECT REGEXP_LIKE(@regexp_posix_long_s, '[[:alnum:]][[:digit:]]$', 'c') AS ordinary_sensitive,
+       REGEXP_LIKE(@regexp_posix_large_long_s, '[[:alnum:]][[:digit:]]$', 'c') AS large_sensitive,
+       REGEXP_LIKE(X'C5BF31', _binary '[[:alnum:]][[:digit:]]$', 'i') AS ordinary_binary,
+       REGEXP_LIKE(CONCAT(REPEAT(X'78', 1048576), X'C5BF31'), _binary '[[:alnum:]][[:digit:]]$', 'i') AS large_binary,
+       REGEXP_LIKE('é１', '[[:alpha:]][[:digit:]]$', 'i') AS ordinary_unicode_fold,
+       REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), 'é１'), '[[:alpha:]][[:digit:]]$', 'i') AS large_unicode_fold,
+       REGEXP_LIKE('@1', '[[:alnum:]][[:digit:]]$', 'i') AS ordinary_punctuation_fold,
+       REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), '@1'), '[[:alnum:]][[:digit:]]$', 'i') AS large_punctuation_fold,
+       REGEXP_LIKE('K1', '[[:alnum:]][[:digit:]]$', 'i') AS ordinary_kelvin_fold,
+       REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), 'K1'), '[[:alnum:]][[:digit:]]$', 'i') AS large_kelvin_fold;
+SELECT REGEXP_SUBSTR(@regexp_posix_long_s, '[[:alnum:]][[:digit:]]$', 1, 1, 'i') = @regexp_posix_long_s AS ordinary_named_substr,
+       REGEXP_INSTR(@regexp_posix_large_long_s, '[[:alnum:]][[:digit:]]$', 1, 1, 0, 'i') = 1048577 AS large_named_instr,
+       REGEXP_REPLACE(@regexp_posix_long_s, '[[:alnum:]][[:digit:]]$', 'X', 1, 0, 'i') = 'X' AS ordinary_named_replace,
+       REGEXP_REPLACE(@regexp_posix_large_long_s, '[[:alnum:]][[:digit:]]$', 'X', 1, 0, 'i') = CONCAT(REPEAT('x', 1048576), 'X') AS large_named_replace;
 PREPARE regexp_posix_large_rebind FROM 'SELECT REGEXP_LIKE(?, ?) AS large_prepared';
 SET @regexp_posix_large_pattern = '[[:alpha:]]$';
 EXECUTE regexp_posix_large_rebind USING @large_posix_alpha, @regexp_posix_large_pattern;

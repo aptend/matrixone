@@ -1283,10 +1283,12 @@ func regexp2ClassHasCaseToken(pattern string, start, end int) bool {
 		if pattern[i] == '[' {
 			if tokenEnd, ok := regexp2ClassTokenEnd(pattern, i); ok && tokenEnd <= end {
 				token := pattern[i:tokenEnd]
-				if token == `[:upper:]` || token == `[:lower:]` ||
-					token == `[:^upper:]` || token == `[:^lower:]` {
+				switch token {
+				case `[:upper:]`, `[:lower:]`, `[:alnum:]`, `[:word:]`, `[:ascii:]`, `[:graph:]`, `[:print:]`,
+					`[:^upper:]`, `[:^lower:]`, `[:^alnum:]`, `[:^word:]`, `[:^ascii:]`, `[:^graph:]`, `[:^print:]`:
 					return true
 				}
+
 				i = tokenEnd
 				continue
 			}

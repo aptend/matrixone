@@ -67,6 +67,7 @@ func pipelineBackendCreateOptions(cfg *PipelineConfig) []morpc.ClientOption {
 	// bounds each of the two wait phases, so the total wait is finite and at most
 	// twice that value. It is always positive after cfg.fill().
 	return []morpc.ClientOption{
+		morpc.WithClientParallelStreamExpansion(),
 		morpc.WithClientAutoCreateQueueWaitTimeout(cfg.TimeOutForEachConnect),
 		morpc.WithClientAutoCreateWaitTimeout(cfg.TimeOutForEachConnect),
 	}

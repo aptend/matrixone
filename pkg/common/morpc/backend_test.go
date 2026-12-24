@@ -2994,7 +2994,7 @@ func TestLockedStream(t *testing.T) {
 	)
 }
 
-// Start with one ordinary pooled transport. Hold only expansion at its
+// Start with one ordinary pooled transport. Hold the first expansion at its
 // context-aware factory boundary, so closing the client also releases the test.
 type gatedExpansionFactory struct {
 	ContextBackendFactory
@@ -3005,12 +3005,10 @@ type gatedExpansionFactory struct {
 
 func (f *gatedExpansionFactory) CreateWithContext(ctx context.Context, addr string, opts ...BackendOption) (Backend, error) {
 	attempt := f.calls.Add(1)
-	if attempt == 1 {
+	if attempt != 2 {
 		return f.ContextBackendFactory.CreateWithContext(ctx, addr, opts...)
 	}
-	if attempt == 2 {
-		close(f.expanding)
-	}
+	close(f.expanding)
 	select {
 	case <-f.proceed:
 		return f.ContextBackendFactory.CreateWithContext(ctx, addr, opts...)
@@ -3019,15 +3017,7 @@ func (f *gatedExpansionFactory) CreateWithContext(ctx context.Context, addr stri
 	}
 }
 
-func TestNewStreamReusesBackendDuringExpansion(t *testing.T) {
-	testPoolReturnDuringExpansion(t, 1)
-}
-
-func TestCompetingStreamsShareExpansionRetry(t *testing.T) {
-	testPoolReturnDuringExpansion(t, 2)
-}
-
-func testPoolReturnDuringExpansion(t *testing.T, waiters int) {
+func newExpansionEndpoint(t *testing.T) (string, *gatedExpansionFactory) {
 	t.Helper()
 	// Keep the Unix socket path short even with a long test name.
 	dir, err := os.MkdirTemp("", "mo-morpc-")
@@ -3040,11 +3030,69 @@ func testPoolReturnDuringExpansion(t *testing.T, waiters int) {
 	})
 	require.NoError(t, app.Start())
 	t.Cleanup(func() { require.NoError(t, app.Stop()) })
-	factory := &gatedExpansionFactory{
+	return addr, &gatedExpansionFactory{
 		ContextBackendFactory: NewGoettyBasedBackendFactory(newTestCodec()).(ContextBackendFactory),
 		expanding:             make(chan struct{}),
 		proceed:               make(chan struct{}),
 	}
+}
+
+func TestParallelStreamExpansion(t *testing.T) {
+	addr, factory := newExpansionEndpoint(t)
+	rc, err := NewClient(t.Name(), factory, WithClientMaxBackendPerHost(3),
+		WithClientParallelStreamExpansion(), WithClientAutoCreateWaitTimeout(5*time.Second))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rc.Close()) })
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	holder, err := rc.NewStream(ctx, addr, true)
+	require.NoError(t, err)
+	defer holder.Close(false)
+
+	type result struct {
+		s   Stream
+		err error
+	}
+	results := make(chan result, 2)
+	open := func() {
+		s, err := rc.NewStream(ctx, addr, true)
+		results <- result{s, err}
+	}
+	go open()
+	select {
+	case <-factory.expanding:
+	case <-ctx.Done():
+		t.Fatal("first expansion never started")
+	}
+	go open()
+	// Neither existing stream is released until both have opened. Only a
+	// different connection can make progress while the first dial is held.
+	for i := range 2 {
+		select {
+		case r := <-results:
+			require.NoError(t, r.err)
+			defer r.s.Close(false)
+		case <-ctx.Done():
+			t.Fatal("stream blocked behind the stalled dial")
+		}
+		if i == 0 {
+			close(factory.proceed)
+		}
+	}
+	require.EqualValues(t, 3, factory.calls.Load())
+}
+
+func TestNewStreamReusesBackendDuringExpansion(t *testing.T) {
+	testPoolReturnDuringExpansion(t, 1)
+}
+
+func TestCompetingStreamsShareExpansionRetry(t *testing.T) {
+	testPoolReturnDuringExpansion(t, 2)
+}
+
+func testPoolReturnDuringExpansion(t *testing.T, waiters int) {
+	t.Helper()
+	addr, factory := newExpansionEndpoint(t)
 	opts := []ClientOption{WithClientInitBackends([]string{addr}, []int{1}),
 		WithClientMaxBackendPerHost(2), WithClientEnableAutoCreateBackend(), WithClientAutoCreateWaitTimeout(5 * time.Second)}
 	if waiters == 2 {

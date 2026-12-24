@@ -1023,6 +1023,16 @@ func (c *client) getBackendForOperation(
 	lock bool,
 ) (Backend, *backendCreateState, error) {
 	c.mu.Lock()
+	if lock && c.options.enableAutoCreate && !c.mu.closing && !c.mu.closed {
+		state := c.mu.creating[backend]
+		if c.hasBackendCreateLocked(backend, state) && state.poolLocked() {
+			// This is a full unsuccessful rotation. Preserve the cursor for
+			// when the next backend is published without revisiting each lock.
+			atomic.AddUint64(&c.mu.ops[backend].seq, uint64(len(c.mu.backends[backend])))
+			c.mu.Unlock()
+			return nil, state, ErrBackendCreating
+		}
+	}
 	// Preserve the healthy-backend fast path. Only compact terminal capacity
 	// after selection misses; doing a full slice rewrite before every Send/Ping
 	// would add avoidable work to the per-operation hot path.
@@ -1423,8 +1433,24 @@ type backendCreateState struct {
 // A hint to repeat normal pool admission, not ownership of a backend.
 // Multiple backends may return concurrently; none retains a client or waiter.
 type backendReuseSignal struct {
-	once sync.Once
-	done chan struct{}
+	once      sync.Once
+	done      chan struct{}
+	allLocked bool
+}
+
+// Under c.mu, only the current factory can add a backend. Removal cannot
+// make a locked pool selectable. Any unlock invalidates the observation.
+func (s *backendCreateState) poolLocked() bool {
+	signal := s.reuse.Load()
+	if signal == nil || !signal.allLocked {
+		return false
+	}
+	select {
+	case <-signal.done:
+		return false
+	default:
+		return true
+	}
 }
 
 func (s *backendReuseSignal) notify() {
@@ -1442,9 +1468,11 @@ func (s *backendCreateState) watchPoolUnlockLocked(backends []Backend) {
 		}
 	}
 	var signal *backendReuseSignal
+	allLocked := true
 	for _, b := range backends {
 		rb, ok := b.(*remoteBackend)
 		if !ok || rb.LastActiveTime().IsZero() || !rb.admissionAvailable() {
+			allLocked = false
 			continue
 		}
 		if signal == nil {
@@ -1453,6 +1481,9 @@ func (s *backendCreateState) watchPoolUnlockLocked(backends []Backend) {
 		if rb.watchUnlock(signal) {
 			break // already selectable
 		}
+	}
+	if signal != nil {
+		signal.allLocked = allLocked
 	}
 	// If the old pool drained in the meantime, stop advertising its already
 	// closed signal: the factory is now the only source of new capacity.

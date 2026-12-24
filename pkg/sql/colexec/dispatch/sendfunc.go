@@ -84,20 +84,20 @@ func (o *exchangeObservation) publish(stats *process.OperatorStats) {
 	stats.AddExtraStat("ExchangeRemoteWriteNanos", o.remote.writeTime.Nanoseconds())
 }
 
-func (ap *Dispatch) encodeRemoteBatch(proc *process.Process, bat *batch.Batch) ([]byte, error) {
+func (dispatch *Dispatch) encodeRemoteBatch(proc *process.Process, bat *batch.Batch) ([]byte, error) {
 	started := time.Now()
-	data, err := marshalRemoteBatch(proc, bat, &ap.sendBuf)
-	ap.ctr.observation.encodeTime += time.Since(started)
+	data, err := marshalRemoteBatch(proc, bat, &dispatch.sendBuf)
+	dispatch.ctr.observation.encodeTime += time.Since(started)
 	if err == nil {
-		ap.ctr.observation.encodedBytes += int64(len(data))
+		dispatch.ctr.observation.encodedBytes += int64(len(data))
 	}
 	return data, err
 }
 
-func (ap *Dispatch) sendRemoteBatch(ctx context.Context, data []byte, receiver *process.WrapCs,
+func (dispatch *Dispatch) sendRemoteBatch(ctx context.Context, data []byte, receiver *process.WrapCs,
 	mode receiverFailureMode, receiverID string) (sendBatchOutcome, error) {
 	outcome, err := sendBatchToClientSessionOutcome(ctx, data, receiver, mode, receiverID)
-	o, r := &ap.ctr.observation.remote, outcome.observation
+	o, r := &dispatch.ctr.observation.remote, outcome.observation
 	o.bytes += r.bytes
 	o.messages += r.messages
 	o.batches += r.batches
@@ -107,16 +107,16 @@ func (ap *Dispatch) sendRemoteBatch(ctx context.Context, data []byte, receiver *
 	return outcome, err
 }
 
-func (ap *Dispatch) enqueueLocalBatch(proc *process.Process, receiver int, bat *batch.Batch) (bool, error) {
+func (dispatch *Dispatch) enqueueLocalBatch(proc *process.Process, receiver int, bat *batch.Batch) (bool, error) {
 	started := time.Now()
-	defer func() { ap.ctr.observation.localEnqueueTime += time.Since(started) }()
-	return ap.ctr.sp.SendBatch(proc.Ctx, receiver, bat, nil)
+	defer func() { dispatch.ctr.observation.localEnqueueTime += time.Since(started) }()
+	return dispatch.ctr.sp.SendBatch(proc.Ctx, receiver, bat, nil)
 }
 
-func (ap *Dispatch) notifyLocalBatch(proc *process.Process, receiver int) bool {
+func (dispatch *Dispatch) notifyLocalBatch(proc *process.Process, receiver int) bool {
 	started := time.Now()
-	defer func() { ap.ctr.observation.localEnqueueTime += time.Since(started) }()
-	return ap.LocalRegs[receiver].SendData(proc.Ctx, ap.ctr.sp, receiver)
+	defer func() { dispatch.ctr.observation.localEnqueueTime += time.Since(started) }()
+	return dispatch.LocalRegs[receiver].SendData(proc.Ctx, dispatch.ctr.sp, receiver)
 }
 
 var (

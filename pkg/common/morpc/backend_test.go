@@ -2767,6 +2767,7 @@ func TestBackendConnectAttemptTimeoutHonorsTotalBudget(t *testing.T) {
 func TestBackendInitialDialBudget(t *testing.T) {
 	const ms = time.Millisecond
 	retry := WithBackendInitialDialTimeout(2 * time.Second)
+	bounded := []BackendOption{WithBackendConnectAttemptTimeout(time.Second), WithBackendInitialDialTimeout(time.Second)}
 	for _, tc := range []struct {
 		name     string
 		options  []BackendOption
@@ -2785,6 +2786,10 @@ func TestBackendInitialDialBudget(t *testing.T) {
 			[]time.Duration{3 * time.Second}, 3 * time.Second, true},
 		{"shorter cap", []BackendOption{retry, WithBackendConnectAttemptTimeout(time.Second)}, 1, 0,
 			[]time.Duration{time.Second, time.Second}, 2 * time.Second, false},
+		{"equal cap transient", bounded, 2, 10 * ms,
+			[]time.Duration{time.Second, time.Second, time.Second}, 3210 * ms, false},
+		{"equal cap persistent", bounded, 3, 0,
+			[]time.Duration{time.Second, time.Second, time.Second}, 5 * time.Second, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rb, conn, clock := newConnectTimeoutTestBackend(t, 0, tc.failures, tc.options...)

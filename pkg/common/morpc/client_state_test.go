@@ -579,6 +579,7 @@ func TestPoolReturnDuringQueuedExpansion(t *testing.T) {
 	}
 	pool := []Backend{a, b}
 	state.watchPoolUnlockLocked(pool)
+	require.True(t, state.poolLocked())
 	first := state.reuse.Load()
 	require.NotNil(t, first)
 	state.watchPoolUnlockLocked(pool)
@@ -593,6 +594,7 @@ func TestPoolReturnDuringQueuedExpansion(t *testing.T) {
 	}()
 	b.Unlock()
 	<-unlocked
+	require.False(t, state.poolLocked())
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	var start time.Time
@@ -608,6 +610,7 @@ func TestPoolReturnDuringQueuedExpansion(t *testing.T) {
 	state.watchPoolUnlockLocked(pool)
 	next := state.reuse.Load()
 	require.NotSame(t, first, next)
+	require.True(t, state.poolLocked())
 	select {
 	case <-next.done:
 		t.Fatal("stale return notified the next cohort")
@@ -623,9 +626,16 @@ func TestPoolReturnDuringQueuedExpansion(t *testing.T) {
 	state.watchPoolUnlockLocked(pool)
 	require.Nil(t, state.reuse.Load(), "no eligible old connection remains")
 
-	// Simulate an unlock between the caller's pool miss and subscription.
 	b.atomic.lastActiveTime.Store(time.Now())
+	b.Lock()
 	state.watchPoolUnlockLocked(pool)
+	require.NotNil(t, state.reuse.Load())
+	require.False(t, state.poolLocked(), "a partial watch cannot certify the whole pool")
+	b.Unlock()
+
+	// Simulate an unlock between the caller's pool miss and subscription.
+	state.watchPoolUnlockLocked(pool)
+	require.False(t, state.poolLocked())
 	select {
 	case <-state.reuse.Load().done:
 	default:

@@ -19,8 +19,7 @@ package physical
 // smallest useful hash owner. Do not assume the estimate is a memory bound.
 func DistinctOwners(lanes int, output, batch Quantity, threshold, floor, available uint64) int {
 	if lanes < 2 || floor == 0 || threshold/floor < 3 ||
-		!output.Known || !finiteNonnegative(output.Value) || output.Value < float64(floor) ||
-		!batch.Known || !finiteNonnegative(batch.Value) || batch.Value <= 0 {
+		!output.valid() || output.Value < float64(floor) || !batch.valid() || batch.Value <= 0 {
 		return 1
 	}
 	// One threshold for DISTINCT and one for its parent, including the final

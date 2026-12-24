@@ -49,34 +49,28 @@ func (c *Compile) joinInputsOnCoordinator(probe, build []*Scope) bool {
 
 // Do not move a coordinator Window. A distributed shuffle can consume
 // windows already running on their complete partition owners.
-func (c *Compile) joinNeedsLocalWindow(node *plan.Node, probe, build []*Scope) bool {
-	localInputs := c.joinInputsOnCoordinator(probe, build)
-	if !node.Stats.HashmapStats.Shuffle && localInputs {
+func (c *Compile) joinNeedsLocalWindow(h *plan.HashMapStats, probe, build []*Scope, localInputs bool, p, b inputDependencies) bool {
+	if !h.Shuffle && localInputs {
 		return false
 	}
-	hasWindow := scopesContainOperator(probe, vm.Window) || scopesContainOperator(build, vm.Window)
-	if hasWindow && localInputs && len(c.cnList) == 1 && sameExecutionAddr(c.cnList[0].Addr, c.addr) {
+	if localInputs && len(c.cnList) == 1 && sameExecutionAddr(c.cnList[0].Addr, c.addr) {
 		// A coordinator-only shuffle never encodes the Window tree. Keep the
 		// selected hash-join topology instead of silently forcing broadcast.
 		// A CN-pinned source can add another receiver to shuffleJoinStageNodes;
 		// retain the old fallback when that owner is not the coordinator.
-		owner, pinned := sinkScanDependencyNode(probe, build)
-		if !pinned || sameExecutionAddr(owner.Addr, c.addr) {
-			return false
-		}
+		return p.pinnedRemote || b.pinnedRemote
 	}
-	if hasWindow && !localInputs && c.distributedWindowOwners() {
-		h := node.Stats.HashmapStats
+	if !localInputs && c.distributedWindowOwners() {
+		// A normal exchange will route both sides anew. Do not require
+		// matching keys or DOP, or treat this as permission to reuse.
 		if h.Shuffle && h.ShuffleMethod == plan.ShuffleMethod_Normal &&
 			h.ShuffleTypeForMultiCN == plan.ShuffleTypeForMultiCN_Simple &&
-			canReuseDistributedShuffleJoin(probe, c.cnList, len(probe)/len(c.cnList)) &&
-			canReuseDistributedShuffleJoin(build, c.cnList, len(build)/len(c.cnList)) {
-			if _, pinned := sinkScanDependencyNode(probe, build); !pinned {
-				return false
-			}
+			deliveredLanes(probe, c.cnList).perWorker > 0 &&
+			deliveredLanes(build, c.cnList).perWorker > 0 {
+			return p.pinned != nil || b.pinned != nil
 		}
 	}
-	return hasWindow
+	return true
 }
 
 // The coordinator may be outside the selected worker set. Do not expand that
@@ -137,6 +131,96 @@ func (c *Compile) localShuffleInput(scopes []*Scope, buckets int) bool {
 	return true
 }
 
+// shuffleReceivers keeps the SINK_SCAN producer on its owning CN while
+// allowing the shuffle receivers to use every query worker. SINK_SCAN consumes
+// an in-process PipelineEdge created for another query step, so its scope cannot
+// be serialized to a remote CN. Including its owning CN in the receiver set lets
+// attachShuffleDispatchSource keep that scope local; the following dispatch can
+// still send buckets to hashbuild receivers on the other query workers.
+func (c *Compile) shuffleReceivers(probeScopes, buildScopes []*Scope, pinned *engine.Node) (engine.Nodes, bool) {
+	stageNodes := c.queryWorkerStageNodes()
+	if pinned != nil {
+		stageNode := *pinned
+		if stageNode.Addr == "" {
+			stageNode = c.materializeScheduledWorker(c.currentCNWorker())
+		}
+		stageNodes = appendStageNode(stageNodes, stageNode)
+	}
+	if len(stageNodes) == 0 {
+		return stageNodes, pinned != nil
+	}
+	workers := len(stageNodes)
+	stageNodes = appendInputNodes(stageNodes, probeScopes, buildScopes)
+	return stageNodes, pinned != nil || len(stageNodes) > workers
+}
+
+// Exactly one input strategy is chosen before lowering a shuffle.
+type shuffleInputMode uint8
+
+const (
+	repartitionInputs  shuffleInputMode = iota // route both inputs
+	reuseProbeBuckets                          // route the build only
+	keepLocalStreams                           // route both without a local fan-in
+	packedLocalShuffle                         // use the local shared pool
+)
+
+type shuffleJoinPlacement struct {
+	nodes               engine.Nodes
+	inputs              shuffleInputMode
+	attachRemoteSources bool
+}
+
+// A reused probe must line up with every receiver. Multi-CN DEDUP
+// merges the probe first and therefore never preserves its buckets.
+func distributedJoinPlacement(node *plan.Node, probe []*Scope, targets engine.Nodes, attachRemote, logicalLeft bool) *shuffleJoinPlacement {
+	p := &shuffleJoinPlacement{nodes: targets, attachRemoteSources: attachRemote}
+	if logicalLeft && node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse &&
+		!(node.JoinType == plan.Node_DEDUP && len(targets) > 1) &&
+		deliveredLanes(probe, targets).matches(int(node.Stats.Dop)) {
+		p.inputs = reuseProbeBuckets
+	}
+	return p
+}
+
+// Fix the receiver set before comparing routes. No operators or receivers
+// are created until the join is lowered.
+func (c *Compile) planShuffleJoin(
+	node, left, right *plan.Node, leftscopes, rightscopes []*Scope,
+	pinned *engine.Node, asofBuildLeft bool,
+) *shuffleJoinPlacement {
+	stageNodes, hasLocalDependency := c.shuffleReceivers(leftscopes, rightscopes, pinned)
+	attachRemoteSources := hasLocalDependency
+	if c.requiresCoordinator(node) {
+		// ensureCoordinatorOnlyFunctions moved both inputs to the coordinator.
+		// Receivers on other CNs would evaluate FOUND_ROWS() or user-level
+		// locks in a rebuilt session that lacks their state. Keep every bucket
+		// on the coordinator. A SINK_SCAN input still rules out local shuffle.
+		stageNodes = c.coordinatorStageNodes()
+		hasLocalDependency = pinned != nil
+		attachRemoteSources = true
+	}
+	// Local shuffle appends the build to the physical probe's PreScopes.
+	// A lazy UNION ALL starts only its own branches, so the build needs
+	// a separate shuffle receiver to start it.
+	probeScopes := leftscopes
+	if asofBuildLeft {
+		probeScopes = rightscopes
+	}
+	dop := node.Stats.Dop
+	packed := !hasLocalDependency && dop > 0 && left.GetStats().GetDop() == dop && right.GetStats().GetDop() == dop &&
+		len(stageNodes) == 1 && len(leftscopes) == 1 && len(rightscopes) == 1 &&
+		!probeScopes[0].LazyPreScopes &&
+		sameExecutionNode(leftscopes[0].NodeInfo, rightscopes[0].NodeInfo) &&
+		leftscopes[0].NodeInfo.Mcpu == int(dop) && rightscopes[0].NodeInfo.Mcpu == int(dop)
+	if packed {
+		return &shuffleJoinPlacement{nodes: stageNodes, inputs: packedLocalShuffle}
+	}
+	if len(stageNodes) == 0 {
+		stageNodes = c.shuffleStageNodes(probeScopes)
+	}
+	return distributedJoinPlacement(node, probeScopes, stageNodes, attachRemoteSources, !asofBuildLeft)
+}
+
 // Local Window pipelines need no remote encoding. Keep the original
 // fallback for remote or pinned inputs and for existing shuffle reuse.
 func (c *Compile) coordinatorWindowShuffle(node *plan.Node, probe, build []*Scope) (engine.Node, bool) {
@@ -151,11 +235,19 @@ func (c *Compile) coordinatorWindowShuffle(node *plan.Node, probe, build []*Scop
 	if !c.localShuffleInput(probe, buckets) || !c.localShuffleInput(build, buckets) {
 		return engine.Node{}, false
 	}
-	if _, pinned := sinkScanDependencyNode(probe, build); pinned {
-		return engine.Node{}, false
-	}
 	worker, ok := c.coordinatorQueryWorker()
 	return worker, ok && int(node.Stats.Dop) <= worker.Mcpu
+}
+
+// Selection must check the same attachment that lowering will use. Only
+// ordinary movable builds may fall back to the first probe on another CN.
+func colocatedProbe(probes []*Scope, build *Scope) *Scope {
+	for _, probe := range probes {
+		if sameExecutionNode(probe.NodeInfo, build.NodeInfo) {
+			return probe
+		}
+	}
+	return nil
 }
 
 // JoinMap is a process-local dependency, not a remotely transported result.
@@ -164,12 +256,11 @@ func (c *Compile) coordinatorWindowShuffle(node *plan.Node, probe, build []*Scop
 // Local SINK_SCAN/foreign inputs must also stay with their owning process;
 // attaching such a build below a remote probe does not relocate that state.
 // Shuffle has its own owner-aware stage placement and does not use this path.
-func (c *Compile) colocateBroadcastJoinInputs(probe, build []*Scope) ([]*Scope, []*Scope) {
+func (c *Compile) colocateBroadcastJoinInputs(probe, build []*Scope, hasLocalInput bool) ([]*Scope, []*Scope) {
 	// Preserve already-local parallel pipelines and their probe fanout.
 	if c.joinInputsOnCoordinator(probe, build) {
 		return probe, build
 	}
-	_, hasLocalInput := sinkScanDependencyNode(probe, build)
 	remoteBuildMismatch := len(probe) == 1 && c.IsSingleScope(build) &&
 		build[0].Magic == Remote && !sameExecutionNode(probe[0].NodeInfo, build[0].NodeInfo)
 	if !hasLocalInput && !remoteBuildMismatch {

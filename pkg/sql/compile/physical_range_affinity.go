@@ -37,9 +37,8 @@ type scanRangeAffinity struct {
 	Nulls        int64
 }
 
-type joinRangeKeyReview struct {
+type joinRangeKey struct {
 	Condition int
-	Selected  bool
 	Type      int32
 	NDV       physical.Quantity
 	Probe     scanRangeAffinity
@@ -49,11 +48,11 @@ type joinRangeKeyReview struct {
 // Inspect both the chosen equality and alternatives. The finalized plan and
 // actual child scopes avoid attributing the transient first-pass Hybrid flag
 // to an input that was ultimately compiled as broadcast.
-func reviewJoinRangeKeys(q *plan.Query, join, left, right *plan.Node, probe, build []*Scope, workers engine.Nodes) []joinRangeKeyReview {
+func joinRangeKeys(q *plan.Query, join, left, right *plan.Node, probe, build []*Scope, workers engine.Nodes) []joinRangeKey {
 	if q == nil || join == nil || join.GetStats().GetHashmapStats() == nil || len(workers) < 2 {
 		return nil
 	}
-	var keys []joinRangeKeyReview
+	var keys []joinRangeKey
 	for i, cond := range join.OnList {
 		f := cond.GetF()
 		if f == nil || f.Func == nil || !plan2.IsEqualFunc(f.Func.Obj) || len(f.Args) != 2 {
@@ -70,13 +69,13 @@ func reviewJoinRangeKeys(q *plan.Query, join, left, right *plan.Node, probe, bui
 			continue
 		}
 		ndv := physical.Quantity{}
-		if finiteReviewValue(cond.Ndv) {
+		if finiteEstimate(cond.Ndv) {
 			ndv = physical.Known(cond.Ndv)
 		}
-		keys = append(keys, joinRangeKeyReview{
-			Condition: i, Selected: int(join.Stats.HashmapStats.ShuffleColIdx) == i, Type: a.Typ.Id, NDV: ndv,
-			Probe: reviewScanRangeAffinity(q, left, a.GetCol().ColPos, a.Typ.Id, probe, workers),
-			Build: reviewScanRangeAffinity(q, right, b.GetCol().ColPos, b.Typ.Id, build, workers),
+		keys = append(keys, joinRangeKey{
+			Condition: i, Type: a.Typ.Id, NDV: ndv,
+			Probe: scanAffinity(q, left, a.GetCol().ColPos, a.Typ.Id, probe, workers),
+			Build: scanAffinity(q, right, b.GetCol().ColPos, b.Typ.Id, build, workers),
 		})
 	}
 	return keys
@@ -127,7 +126,7 @@ func rangeAffinityScan(q *plan.Query, node *plan.Node, slot, typ int32) *plan.No
 	return nil
 }
 
-func reviewScanRangeAffinity(q *plan.Query, node *plan.Node, slot, typ int32, scopes []*Scope, workers engine.Nodes) scanRangeAffinity {
+func scanAffinity(q *plan.Query, node *plan.Node, slot, typ int32, scopes []*Scope, workers engine.Nodes) scanRangeAffinity {
 	var result scanRangeAffinity
 	if q == nil || len(workers) < 2 || len(scopes) != len(workers) {
 		return result

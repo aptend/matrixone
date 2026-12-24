@@ -129,21 +129,19 @@ func (c *Compile) distributedDistinctOwners(node *plan.Node, worker engine.Node,
 	}
 	remote := false
 	for _, scopes := range inputs {
-		owners, ok := reviewScopeOwners(scopes, c.cnList)
+		owners, ok := stageOwners(scopes, c.cnList)
 		if !ok {
 			return 1
 		}
-		for _, owner := range owners {
-			remote = remote || owner.Worker != worker.Id
-		}
+		remote = remote || len(owners) > 1 || !owners[worker.Id]
 	}
 	if !remote {
 		return 1
 	}
 	limit := c.localQueryRemaining()
-	input := reviewProjectedInput(node, nil)
-	payload := reviewPayload(input.Rows, input.DenseRowBytes)
-	batch := reviewPayload(physical.Known(float64(objectio.BlockMaxRows)), input.DeclaredRowBytes)
+	input := projectInput(node)
+	payload := input.payload().Dense
+	batch := input.batchBytes()
 	return physical.DistinctOwners(min(dop, worker.Mcpu, shuffle.MaxOwnedBuckets), payload, batch,
 		uint64(colexec.ResolveSpillThreshold(0)), uint64(colexec.AutoSpillTarget(0)), limit)
 }

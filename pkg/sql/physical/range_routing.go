@@ -73,37 +73,19 @@ type RangeKeySideCost struct {
 }
 
 type EquivalentRangeKeyCost struct {
-	Condition                   int
-	Probe, Build                RangeKeySideCost
-	DenseRemote, DeclaredRemote Quantity
-	RiskResidentPerOwner        Quantity
-	AllRowsSingleBucket         Quantity
+	Probe, Build         RangeKeySideCost
+	Remote               Transfer
+	RiskResidentPerOwner Quantity
+	AllRowsSingleBucket  Quantity
 }
 
-// SelectEquivalentRangeKey chooses within a set of already legal, equivalent
-// routing keys, with the reference first. This does not select a new algorithm
-// or placement. Require two-sided range evidence and capacity checks on the
-// modeled build component; neither check claims a runtime memory grant or
-// guarantees a latency improvement.
-func SelectEquivalentRangeKey(keys []EquivalentRangeKeyCost, localCap Quantity) int {
-	if len(keys) == 0 {
-		return -1
-	}
-	best := keys[0]
-	if !localCap.Known || !best.DenseRemote.Known || !best.DeclaredRemote.Known {
-		return best.Condition
-	}
-	for _, key := range keys[1:] {
-		if key.Probe.UsesRangeScenario && key.Build.UsesRangeScenario &&
-			key.Probe.PeakBucketFraction < 1 && key.Build.PeakBucketFraction < 1 &&
-			key.RiskResidentPerOwner.Known && key.AllRowsSingleBucket.Known &&
-			key.RiskResidentPerOwner.Value <= localCap.Value && key.AllRowsSingleBucket.Value <= localCap.Value &&
-			key.DenseRemote.Known && key.DeclaredRemote.Known &&
-			key.DenseRemote.Value < best.DenseRemote.Value && key.DeclaredRemote.Value < best.DeclaredRemote.Value {
-			best = key
-		}
-	}
-	return best.Condition
+// PreferTo compares only equivalent, legal range routes. An assumed
+// uniform distribution is allowed on the reference, not on the alternative.
+func (key EquivalentRangeKeyCost) PreferTo(reference EquivalentRangeKeyCost, available Quantity) bool {
+	return key.Probe.UsesRangeScenario && key.Build.UsesRangeScenario &&
+		key.Probe.PeakBucketFraction < 1 && key.Build.PeakBucketFraction < 1 &&
+		key.RiskResidentPerOwner.valid() && key.AllRowsSingleBucket.valid() &&
+		key.Remote.PreferTo(reference.Remote, Known(max(key.RiskResidentPerOwner.Value, key.AllRowsSingleBucket.Value)), available)
 }
 
 // EstimateRangeRouting compares a scan layout (one bucket per owner) with

@@ -85,6 +85,7 @@ func TestWindowReusesGroupBucketOwnership(t *testing.T) {
 		eligible          bool
 		mcpu              int
 		lostPhysicalOwner bool
+		shortLayout       bool
 		distributed       bool
 	}{
 		{name: "same grouping key", eligible: true},
@@ -95,6 +96,8 @@ func TestWindowReusesGroupBucketOwnership(t *testing.T) {
 			ns[3].SpillMem = 0
 		}},
 		{name: "complete CN buckets", eligible: true, distributed: true},
+		{name: "missing one lane on every CN", eligible: true, distributed: true, shortLayout: true,
+			edit: func(_ *Compile, ns []*plan.Node) { ns[1].Stats.Dop = 3 }},
 		{name: "missing remote owner", eligible: true, distributed: true, lostPhysicalOwner: true},
 		{name: "ordinary window retains binder tag", eligible: true, distributed: true, edit: func(_ *Compile, ns []*plan.Node) {
 			ns[3].WinSpecList[0].GetW().PartitionBy[0] = plan2.GetColExpr(types.T_int64.ToType().PlanType(), 11, 0)
@@ -102,6 +105,9 @@ func TestWindowReusesGroupBucketOwnership(t *testing.T) {
 		{name: "parallel scope retains its owners", eligible: true, mcpu: 4},
 		{name: "logical shuffle but physical owner lost", eligible: true, lostPhysicalOwner: true},
 		{name: "different key", edit: func(_ *Compile, ns []*plan.Node) { ns[1].Stats.HashmapStats.ShuffleColIdx = 1 }},
+		{name: "same slot with changed type", edit: func(_ *Compile, ns []*plan.Node) {
+			ns[1].ProjectList[0].Typ = types.T_int32.ToType().PlanType()
+		}},
 		{name: "rollup key", edit: func(_ *Compile, ns []*plan.Node) { ns[1].GroupingFlag[0] = false }},
 		{name: "multi CN", edit: func(c *Compile, _ []*plan.Node) { c.cnList = append(c.cnList, engine.Node{Addr: "remote"}) }},
 		{name: "bounded partition", edit: func(_ *Compile, ns []*plan.Node) { ns[2].Limit = plan2.MakePlan2Uint64ConstExprWithType(1) }},
@@ -139,16 +145,21 @@ func TestWindowReusesGroupBucketOwnership(t *testing.T) {
 				require.Nil(t, part)
 				return
 			}
-			require.Same(t, nodes[2], part)
+			require.NotNil(t, part)
+			require.Same(t, nodes[2], part.partition)
 			before := proto.Clone(c.pn)
-			scopes := newDistinctSetTestScopes(c, 2)
+			count := 2
+			if tc.distributed {
+				count = 4 // two buckets on each CN
+			}
+			scopes := newDistinctSetTestScopes(c, count)
 			if tc.mcpu > 0 {
 				scopes[0].NodeInfo.Mcpu = tc.mcpu
 			}
 			for i, scope := range scopes {
 				scope.NodeInfo.Addr = c.addr
 				if tc.distributed && !tc.lostPhysicalOwner {
-					scope.NodeInfo.Addr = c.cnList[i].Addr
+					scope.NodeInfo.Addr = c.cnList[i/2].Addr
 				}
 				if !tc.distributed && tc.lostPhysicalOwner {
 					continue
@@ -157,19 +168,19 @@ func TestWindowReusesGroupBucketOwnership(t *testing.T) {
 				g.NeedEval = true
 				scope.setRootOperator(g)
 			}
-			out := c.compileGroupPartitionWindow(nodes[3], part, scopes, 0)
+			out := c.compileGroupPartitionWindow(nodes[3], part, scopes)
 			t.Cleanup(func() {
 				for _, scope := range out {
 					scope.FreeOperator(c)
 					scope.release()
 				}
 			})
-			if tc.lostPhysicalOwner {
+			if tc.lostPhysicalOwner || tc.shortLayout {
 				require.Len(t, out, 1)
 				require.True(t, proto.Equal(before, c.pn))
 				return
 			}
-			require.Len(t, out, 2)
+			require.Len(t, out, count)
 			var spill int64
 			for _, scope := range out {
 				op := scope.RootOp

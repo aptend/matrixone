@@ -2232,16 +2232,12 @@ func (c *Compile) compilePlanNode(step, curNodeIdx int32, nodes []*plan.Node, de
 		if err = validateAggregateConfigs(node, c.proc); err != nil {
 			return nil, err
 		}
-		if part := c.windowGroupPartition(node, nodes); part != nil {
-			ss, err = c.compilePlanScope(step, part.Children[0], nodes)
+		if input := c.windowGroupPartition(node, nodes); input != nil {
+			ss, err = c.compilePlanScope(step, input.partition.Children[0], nodes)
 			if err != nil {
 				return nil, err
 			}
-			joinDop := 0
-			if project := nodes[part.Children[0]]; project.NodeType == plan.Node_PROJECT {
-				joinDop = int(nodes[project.Children[0]].Stats.Dop)
-			}
-			return c.compileGroupPartitionWindow(node, part, ss, joinDop), nil
+			return c.compileGroupPartitionWindow(node, input, ss), nil
 		}
 		ss, err = c.compilePlanScope(step, node.Children[0], nodes)
 		if err != nil {
@@ -7090,37 +7086,6 @@ func shouldBuildLeftForAsof(node, left, right *plan.Node) bool {
 		buildLeftBytes < buildRightBytes
 }
 
-func scopesContainOperator(scopes []*Scope, target vm.OpType) bool {
-	visited := make(map[*Scope]struct{}, len(scopes))
-	stack := append([]*Scope(nil), scopes...)
-	for len(stack) > 0 {
-		last := len(stack) - 1
-		scope := stack[last]
-		stack = stack[:last]
-		if scope == nil {
-			continue
-		}
-		if _, ok := visited[scope]; ok {
-			continue
-		}
-		visited[scope] = struct{}{}
-		found := false
-		if scope.RootOp != nil {
-			_ = vm.HandleAllOp(scope.RootOp, func(_ vm.Operator, op vm.Operator) error {
-				if op.OpType() == target {
-					found = true
-				}
-				return nil
-			})
-		}
-		if found {
-			return true
-		}
-		stack = append(stack, scope.PreScopes...)
-	}
-	return false
-}
-
 func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildScopes []*Scope) []*Scope {
 	if isMixedJSONNumericAsof(node) {
 		// Gather complete inputs on one coordinator worker before selecting
@@ -7144,10 +7109,9 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 	choice := c.selectPhysicalJoin(node, left, right, probeScopes, buildScopes)
 	node = choice.node
 	if choice.gather {
-		// Keep WINDOW local: it has no remote encoding. The same local
-		// stage also gives statement-invariant ON diagnostics a single owner.
-		// Neither shuffle nor parallel copies may independently evaluate
-		// those diagnostic operands.
+		// Local-only dependencies and statement-invariant diagnostics
+		// need one owner. Remote Window support alone is not proof of a
+		// usable distributed delivery.
 		if !c.scopesRunOnCoordinator(probeScopes) {
 			probeScopes = []*Scope{c.newMergeScope(probeScopes)}
 		}
@@ -7159,31 +7123,25 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 			node.Stats.HashmapStats.ShuffleColIdx = -1
 		}
 	}
-	if shouldBuildLeftForAsof(node, left, right) &&
-		!scopesContainOperator(probeScopes, vm.MergeRecursive) &&
-		!scopesContainOperator(buildScopes, vm.MergeRecursive) {
-		if node.Stats.HashmapStats.Shuffle {
-			return c.compileShuffleJoinWithBuildLeft(
-				node, left, right, probeScopes, buildScopes, true, choice.localShuffle)
-		}
-		return c.compileBroadcastAsofBuildLeft(node, left, right, probeScopes, buildScopes)
+	if choice.shuffle != nil {
+		return c.lowerShuffleJoin(node, left, right, probeScopes, buildScopes, *choice.shuffle, choice.buildLeft)
 	}
 	if node.Stats.HashmapStats.Shuffle {
-		if node.JoinType == plan.Node_MARK && !canUseShuffleHashMarkJoinWithInputs(node, left, right) {
-			node.Stats.HashmapStats.Shuffle = false
-			node.Stats.HashmapStats.ShuffleColIdx = -1
-		} else {
-			return c.compileShuffleJoinWithBuildLeft(node, left, right, probeScopes, buildScopes, false, choice.localShuffle)
-		}
+		// MARK can fall back to broadcast after its inputs are known.
+		node.Stats.HashmapStats.Shuffle = false
+		node.Stats.HashmapStats.ShuffleColIdx = -1
+	}
+	if choice.buildLeft {
+		return c.compileBroadcastAsofBuildLeft(node, left, right, probeScopes, buildScopes, choice.pinned)
 	}
 
 	// Resolve local SINK_SCAN/foreign dependencies before any force-one-CN
 	// reshaping. FULL, DEDUP and right-sided equi joins can then change the
 	// probe owner; colocate their build again before installing HashJoin.
-	probeScopes, buildScopes = c.colocateBroadcastJoinInputs(probeScopes, buildScopes)
+	probeScopes, buildScopes = c.colocateBroadcastJoinInputs(probeScopes, buildScopes, choice.pinned)
 	if broadcastJoinForcesOneCN(node, c.broadcastJoinUsesHash(node)) {
 		probeScopes = c.newProbeScopeListForBroadcastJoin(probeScopes, true)
-		probeScopes, buildScopes = c.colocateBroadcastJoinInputs(probeScopes, buildScopes)
+		probeScopes, buildScopes = c.colocateBroadcastJoinInputs(probeScopes, buildScopes, choice.pinned)
 	}
 	rs := c.compileProbeSideForBroadcastJoin(node, left, right, probeScopes)
 	rs = c.compileBuildSideForBroadcastJoin(node, rs, buildScopes)
@@ -7193,7 +7151,7 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 
 func (c *Compile) compileBroadcastAsofBuildLeft(
 	node, left, right *plan.Node,
-	leftScopes, rightScopes []*Scope,
+	leftScopes, rightScopes []*Scope, pinned bool,
 ) []*Scope {
 	// Independent right scan scopes would each produce one local predecessor
 	// for every broadcast left row. Merge them into one stream so finalization
@@ -7203,7 +7161,7 @@ func (c *Compile) compileBroadcastAsofBuildLeft(
 		rightScopes = []*Scope{c.newMergeScope(rightScopes)}
 	}
 	rightScopes = c.wrapLazyBroadcastProbeOwner(rightScopes)
-	rightScopes, leftScopes = c.colocateBroadcastJoinInputs(rightScopes, leftScopes)
+	rightScopes, leftScopes = c.colocateBroadcastJoinInputs(rightScopes, leftScopes, pinned)
 
 	leftTypes := make([]types.Type, len(left.ProjectList))
 	for i, expr := range left.ProjectList {
@@ -7222,73 +7180,14 @@ func (c *Compile) compileBroadcastAsofBuildLeft(
 	return c.compileBuildSideForBroadcastJoin(node, rightScopes, leftScopes)
 }
 
-func (c *Compile) compileShuffleJoin(
-	node, left, right *plan.Node,
-	leftscopes, rightscopes []*Scope,
+func (c *Compile) lowerShuffleJoin(
+	node, left, right *plan.Node, leftscopes, rightscopes []*Scope,
+	placement shuffleJoinPlacement, asofBuildLeft bool,
 ) []*Scope {
-	return c.compileShuffleJoinWithBuildLeft(
-		node, left, right, leftscopes, rightscopes, false, nil)
-}
-
-func (c *Compile) compileShuffleJoinWithBuildLeft(
-	node, left, right *plan.Node,
-	leftscopes, rightscopes []*Scope,
-	asofBuildLeft bool,
-	windowTargets engine.Nodes,
-) []*Scope {
-	if len(windowTargets) != 0 {
-		return c.compileDistributedShuffleJoin(node, left, right, leftscopes, rightscopes,
-			shuffleJoinPlacement{nodes: windowTargets, keepLocalStreams: true}, asofBuildLeft)
+	if placement.inputs == packedLocalShuffle {
+		return c.compileLocalShuffleJoinWithBuildLeft(node, left, right, leftscopes, rightscopes, asofBuildLeft)
 	}
-	stageNodes, hasLocalDependency := c.shuffleJoinStageNodes(leftscopes, rightscopes)
-	attachRemoteSources := hasLocalDependency
-	if c.requiresCoordinator(node) {
-		// ensureCoordinatorOnlyFunctions moved both inputs to the coordinator.
-		// Receivers on other CNs would evaluate FOUND_ROWS() or user-level
-		// locks in a rebuilt session that lacks their state. Keep every bucket
-		// on the coordinator. A SINK_SCAN input still rules out local shuffle.
-		stageNodes = c.coordinatorStageNodes()
-		_, hasLocalDependency = sinkScanDependencyNode(leftscopes, rightscopes)
-		attachRemoteSources = true
-	}
-	// Local shuffle appends the build to the physical probe's PreScopes.
-	// A lazy UNION ALL starts only its own branches, so the build needs
-	// a separate shuffle receiver to start it.
-	probeScopes := leftscopes
-	if asofBuildLeft {
-		probeScopes = rightscopes
-	}
-	if !hasLocalDependency &&
-		len(stageNodes) == 1 && len(leftscopes) == 1 && len(rightscopes) == 1 &&
-		!probeScopes[0].LazyPreScopes &&
-		sameExecutionNode(leftscopes[0].NodeInfo, rightscopes[0].NodeInfo) &&
-		leftscopes[0].NodeInfo.Mcpu == int(left.Stats.Dop) &&
-		rightscopes[0].NodeInfo.Mcpu == int(right.Stats.Dop) {
-		return c.compileLocalShuffleJoinWithBuildLeft(
-			node, left, right, leftscopes, rightscopes, asofBuildLeft)
-	}
-	return c.compileDistributedShuffleJoin(
-		node, left, right, leftscopes, rightscopes,
-		shuffleJoinPlacement{nodes: stageNodes, attachRemoteSources: attachRemoteSources}, asofBuildLeft)
-}
-
-// canReuseDistributedShuffleJoin reports whether probeScopes already use the
-// physical layout required by distributed shuffle: one Mcpu=1 scope per
-// global bucket, ordered by stage node and then by that node's bucket index.
-// A packed scope (one scope with Mcpu=dop) is reusable only by the local
-// shared-pool implementation and must be reshuffled before distributed use.
-func canReuseDistributedShuffleJoin(probeScopes []*Scope, stageNodes engine.Nodes, dop int) bool {
-	if dop <= 0 || len(stageNodes) == 0 || len(probeScopes) != len(stageNodes)*dop {
-		return false
-	}
-	for i, scope := range probeScopes {
-		// Reuse also puts the build in the probe's PreScopes.
-		if scope == nil || scope.LazyPreScopes || scope.NodeInfo.Mcpu != 1 ||
-			!sameExecutionNode(scope.NodeInfo, stageNodes[i/dop]) {
-			return false
-		}
-	}
-	return true
+	return c.compileDistributedShuffleJoin(node, left, right, leftscopes, rightscopes, placement, asofBuildLeft)
 }
 
 // shuffleStageNodes returns the CNs that receive in a shuffle of scopes: the
@@ -7462,12 +7361,6 @@ func constructShuffleJoinOPWithBuildLeft(
 		panic(moerr.NewNYI(c.proc.Ctx, fmt.Sprintf("shuffle join do not support join type '%v'", node.JoinType)))
 	}
 	c.anal.isFirst = false
-}
-
-type shuffleJoinPlacement struct {
-	nodes               engine.Nodes
-	attachRemoteSources bool
-	keepLocalStreams    bool
 }
 
 func (c *Compile) compileDistributedShuffleJoin(
@@ -7826,17 +7719,11 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 		return c.compileSharedBroadcastJoin(node, rs, buildScopes[0], probeScopeGroups)
 	}
 
-	buildScopeAttached := false
-	for i := range rs {
-		if sameExecutionNode(rs[i].NodeInfo, buildScopes[0].NodeInfo) {
-			rs[i].PreScopes = append(rs[i].PreScopes, buildScopes[0])
-			buildScopeAttached = true
-			break
-		}
+	anchor := colocatedProbe(rs, buildScopes[0])
+	if anchor == nil {
+		anchor = rs[0]
 	}
-	if !buildScopeAttached {
-		rs[0].PreScopes = append(rs[0].PreScopes, buildScopes[0])
-	}
+	anchor.PreScopes = append(anchor.PreScopes, buildScopes[0])
 
 	buildOpScopes := make([]*Scope, 0, len(stageNodes))
 
@@ -10263,29 +10150,6 @@ func (c *Compile) coordinatorStageNodes() engine.Nodes {
 	return engine.Nodes{c.materializeScheduledWorker(c.currentCNWorker())}
 }
 
-// shuffleJoinStageNodes keeps the SINK_SCAN producer on its owning CN while
-// allowing the shuffle receivers to use every query worker. SINK_SCAN consumes
-// an in-process PipelineEdge created for another query step, so its scope cannot
-// be serialized to a remote CN. Including its owning CN in the receiver set lets
-// attachShuffleDispatchSource keep that scope local; the following dispatch can
-// still send buckets to hashbuild receivers on the other query workers.
-func (c *Compile) shuffleJoinStageNodes(probeScopes, buildScopes []*Scope) (engine.Nodes, bool) {
-	stageNodes := c.queryWorkerStageNodes()
-	stageNode, hasLocalSource := sinkScanDependencyNode(probeScopes, buildScopes)
-	if hasLocalSource {
-		if stageNode.Addr == "" {
-			stageNode = c.materializeScheduledWorker(c.currentCNWorker())
-		}
-		stageNodes = appendStageNode(stageNodes, stageNode)
-	}
-	if len(stageNodes) == 0 {
-		return stageNodes, hasLocalSource
-	}
-	workers := len(stageNodes)
-	stageNodes = appendInputNodes(stageNodes, probeScopes, buildScopes)
-	return stageNodes, hasLocalSource || len(stageNodes) > workers
-}
-
 // appendInputNodes adds the CNs that the inputs of a shuffle run on. An input
 // can be bound to a CN that is not a worker, as a literal is to the coordinator.
 // A shuffle source only starts below a receiver on its own CN, so that CN has to
@@ -10311,58 +10175,15 @@ func appendStageNode(stageNodes engine.Nodes, node engine.Node) engine.Nodes {
 	return append(stageNodes, scopeNodeWithMcpu(node, 1))
 }
 
-func sinkScanDependencyNode(scopeLists ...[]*Scope) (engine.Node, bool) {
-	visitedScopes := make(map[*Scope]bool)
-	visitedOps := make(map[vm.Operator]bool)
-	for _, scopes := range scopeLists {
-		for _, s := range scopes {
-			if node, ok := scopeTreeSinkScanNode(s, visitedScopes, visitedOps); ok {
-				return node, true
-			}
-		}
-	}
-	return engine.Node{}, false
-}
-
-func scopeTreeSinkScanNode(s *Scope, visitedScopes map[*Scope]bool, visitedOps map[vm.Operator]bool) (engine.Node, bool) {
-	if s == nil || visitedScopes[s] {
-		return engine.Node{}, false
-	}
-	visitedScopes[s] = true
-	if operatorTreeContainsSinkScan(s.RootOp, visitedOps) {
-		return s.NodeInfo, true
-	}
-	for _, pre := range s.PreScopes {
-		if node, ok := scopeTreeSinkScanNode(pre, visitedScopes, visitedOps); ok {
-			return node, true
-		}
-	}
-	return engine.Node{}, false
-}
-
-// operatorTreeContainsSinkScan reports whether the operator tree contains a
-// CN-pinned local source: a SINK_SCAN merge (consumes an in-process
-// PipelineEdge) or an ESQL/SQL foreign external scan (its connection cache
-// lives only on the interactive session's CN). Either one must keep its
-// owning CN inside the shuffle receiver stage set, or no receiver tree would
-// ever start the scope and every shuffle receiver would wait forever.
-func operatorTreeContainsSinkScan(op vm.Operator, visited map[vm.Operator]bool) bool {
-	if op == nil || visited[op] {
-		return false
-	}
-	visited[op] = true
+// A SINK_SCAN consumes in-process state, and a foreign scan depends on
+// its session. Planning and receiver placement must agree on both.
+func isPinnedSource(op vm.Operator) bool {
 	if mergeOp, ok := op.(*merge.Merge); ok && mergeOp.SinkScan {
 		return true
 	}
 	if ext, ok := op.(*external.External); ok && ext.Es != nil &&
 		(ext.Es.ForeignScan != nil || ext.Es.KafkaScan != nil) {
 		return true
-	}
-	base := op.GetOperatorBase()
-	for i := 0; i < base.NumChildren(); i++ {
-		if operatorTreeContainsSinkScan(base.GetChildren(i), visited) {
-			return true
-		}
 	}
 	return false
 }
@@ -10552,7 +10373,7 @@ func (c *Compile) groupOrderedTopRemoteRunDependenciesByCNIfNeeded(
 func shuffleBucketsNeedPerCNGrouping(ss []*Scope) bool {
 	receiverOwners := make(map[*process.WaitRegister]map[int]struct{})
 	for ownerIdx, root := range ss {
-		walkScopeTree(root, func(scope *Scope) bool {
+		walkScopes([]*Scope{root}, func(scope *Scope) bool {
 			if scope.Proc == nil {
 				return false
 			}
@@ -10572,7 +10393,7 @@ func shuffleBucketsNeedPerCNGrouping(ss []*Scope) bool {
 	}
 
 	for sourceIdx, root := range ss {
-		if walkScopeTree(root, func(scope *Scope) bool {
+		if walkScopes([]*Scope{root}, func(scope *Scope) bool {
 			d, ok := scope.RootOp.(*dispatch.Dispatch)
 			if !ok {
 				return false
@@ -10595,28 +10416,6 @@ func shuffleBucketsNeedPerCNGrouping(ss []*Scope) bool {
 		}) {
 			return true
 		}
-	}
-	return false
-}
-
-func walkScopeTree(root *Scope, visit func(*Scope) bool) bool {
-	toVisit := []*Scope{root}
-	visited := make(map[*Scope]struct{})
-	for len(toVisit) > 0 {
-		last := len(toVisit) - 1
-		scope := toVisit[last]
-		toVisit = toVisit[:last]
-		if scope == nil {
-			continue
-		}
-		if _, ok := visited[scope]; ok {
-			continue
-		}
-		visited[scope] = struct{}{}
-		if visit(scope) {
-			return true
-		}
-		toVisit = append(toVisit, scope.PreScopes...)
 	}
 	return false
 }
@@ -10696,24 +10495,6 @@ func (c *Compile) mergeScopesByStageNodes(ss []*Scope, stageNodes engine.Nodes) 
 	return rs
 }
 
-func (c *Compile) newShuffleJoinScopeList(
-	probeScopes, buildScopes []*Scope,
-	node *plan.Node,
-) []*Scope {
-	return c.newShuffleJoinScopeListAt(
-		probeScopes, buildScopes, node, c.shuffleStageNodes(probeScopes), false)
-}
-
-func (c *Compile) newShuffleJoinScopeListAt(
-	probeScopes, buildScopes []*Scope,
-	node *plan.Node,
-	cnlist engine.Nodes,
-	attachRemoteSources bool,
-) []*Scope {
-	return c.newShuffleJoinScopeListAtSides(
-		probeScopes, buildScopes, node, shuffleJoinPlacement{nodes: cnlist, attachRemoteSources: attachRemoteSources}, true)
-}
-
 func (c *Compile) newShuffleJoinScopeListAtSides(
 	probeScopes, buildScopes []*Scope,
 	node *plan.Node,
@@ -10721,24 +10502,14 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 	probeIsLogicalLeft bool,
 ) []*Scope {
 	cnlist, attachRemoteSources := placement.nodes, placement.attachRemoteSources
-	if len(cnlist) == 0 {
-		cnlist = c.shuffleStageNodes(probeScopes)
-	}
 	if len(cnlist) <= 1 {
 		node.Stats.HashmapStats.ShuffleTypeForMultiCN = plan.ShuffleTypeForMultiCN_Simple
 	}
 
 	dop := int(node.Stats.Dop)
 	bucketNum := len(cnlist) * dop
-	reuse := probeIsLogicalLeft &&
-		node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse &&
-		canReuseDistributedShuffleJoin(probeScopes, cnlist, dop)
-	// Multi-CN DEDUP normalizes the probe scopes below by merging them, so the
-	// per-bucket layout cannot be reused by the distributed join.
-	if node.JoinType == plan.Node_DEDUP && len(cnlist) > 1 {
-		reuse = false
-	}
-	if !placement.keepLocalStreams {
+	reuse := placement.inputs == reuseProbeBuckets
+	if placement.inputs != keepLocalStreams {
 		if !reuse {
 			probeScopes = c.mergeShuffleJoinInput(node, probeScopes)
 		}

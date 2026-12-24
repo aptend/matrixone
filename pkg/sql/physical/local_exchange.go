@@ -21,9 +21,7 @@ package physical
 // the remaining query budget, leaving half for the join and upstream work.
 // This is a placement bound; actual allocations still require admission.
 func PreferLocalStreams(payload, batch Quantity, streams, buckets int, available uint64) bool {
-	if streams < 2 || streams > buckets ||
-		!payload.Known || !finiteNonnegative(payload.Value) ||
-		!batch.Known || !finiteNonnegative(batch.Value) || batch.Value <= 0 {
+	if streams < 2 || streams > buckets || !payload.valid() || !batch.valid() || batch.Value <= 0 {
 		return false
 	}
 	queues := 2 * float64(streams) * float64(buckets) * batch.Value

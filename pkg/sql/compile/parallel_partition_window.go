@@ -15,7 +15,6 @@
 package compile
 
 import (
-	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/partition"
@@ -118,9 +117,9 @@ func (c *Compile) preferLocalWindowStreams(node *plan.Node, streams, buckets int
 			return false
 		}
 	}
-	input := reviewProjectedInput(node, nil)
-	payload := reviewPayload(input.Rows, input.DenseRowBytes)
-	batch := reviewPayload(physical.Known(float64(objectio.BlockMaxRows)), input.DeclaredRowBytes)
+	input := projectInput(node)
+	payload := input.payload().Dense
+	batch := input.batchBytes()
 	return physical.PreferLocalStreams(payload, batch, streams, buckets, c.localQueryRemaining())
 }
 

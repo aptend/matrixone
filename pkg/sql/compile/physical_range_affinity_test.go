@@ -24,7 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
-func TestReviewScanRangeAffinityUsesActualSourceAndOwner(t *testing.T) {
+func TestScanRangeAffinityUsesActualSourceAndOwner(t *testing.T) {
 	typ := plan.Type{Id: int32(types.T_int32)}
 	col := func(rel, pos int32) *plan.Expr {
 		return &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: rel, ColPos: pos}}}
@@ -43,7 +43,7 @@ func TestReviewScanRangeAffinityUsesActualSourceAndOwner(t *testing.T) {
 	scopes := []*Scope{{DataSource: &Source{node: scan}, NodeInfo: engine.Node{Id: "b", Addr: "b:1", CNCNT: 2, CNIDX: 1}},
 		{DataSource: &Source{node: scan}, NodeInfo: engine.Node{Id: "a", Addr: "a:1", CNCNT: 2, CNIDX: 0}}}
 	review := func(slot int32) scanRangeAffinity {
-		return reviewScanRangeAffinity(q, project, slot, typ.Id, scopes, workers)
+		return scanAffinity(q, project, slot, typ.Id, scopes, workers)
 	}
 	got := review(0)
 	require.True(t, got.Known)

@@ -22,93 +22,114 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/physical"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	routing "github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 )
 
-// Selected is only an experiment proposal based on conditional work. It is
-// deliberately separate from AlternativeDecision's strict production gate.
-type equivalentShuffleReview struct {
-	Reference, Selected int
-	Reason              string
-	Keys                []physical.EquivalentRangeKeyCost
+// rangeInputs are estimates for a fixed join placement. No scope,
+// mutable predicate or runtime grant crosses into the cost policy.
+type rangeInputs struct {
+	owners        []string
+	lanes         int
+	probe, build  projectedInput
+	buildRiskRows physical.Quantity
 }
 
-func reviewEquivalentShuffleKeys(q *plan.Query, node *plan.Node, r joinBoundaryReview) equivalentShuffleReview {
+func (c *Compile) selectRangeShuffleKey(node, left, right *plan.Node, probe, build []*Scope, workers engine.Nodes) *plan.Node {
+	q := c.pn.GetQuery()
 	h := node.GetStats().GetHashmapStats()
-	result := equivalentShuffleReview{Reference: -1, Selected: -1, Reason: "not-equivalent-range-keys"}
-	if h == nil || h.ShuffleType != plan.ShuffleType_Range || len(r.RangeKeys) < 2 {
-		return result
+	if c.execType != plan2.ExecTypeAP_MULTICN || len(workers) < 2 || len(workers) != len(c.cnList) || c.isPrepare || c.proc == nil ||
+		left == nil || right == nil || len(node.OnList) < 2 || h.GetShuffleType() != plan.ShuffleType_Range ||
+		!canChangeRangeKey(q, node) || node.Stats.Dop <= 0 {
+		return node
 	}
-	result.Reference, result.Selected = int(h.ShuffleColIdx), int(h.ShuffleColIdx)
-	if reason := equivalentShuffleLegality(q, node); reason != "" {
-		result.Reason = reason
-		return result
+	if !c.broadcastJoinUsesHash(joinWithPrivateConditions(node)) {
+		return node
 	}
-	owners, lanes := len(r.TargetOwners), r.Dop
-	if owners < 2 || lanes <= 0 || lanes > math.MaxInt32/owners {
-		result.Reason = "invalid-owners-or-lanes"
-		return result
+	local := c.currentCNWorker().ID
+	r := rangeInputs{lanes: int(node.Stats.Dop)}
+	if local == "" || r.lanes > math.MaxInt32/len(workers) {
+		return node
 	}
-	var reference physical.EquivalentRangeKeyCost
-	for _, key := range r.RangeKeys {
-		if !key.Selected {
-			continue
+	for _, w := range workers {
+		if w.Id == "" || w.Mcpu <= 0 || slices.Contains(r.owners, w.Id) {
+			return node
 		}
-		var ok bool
-		reference, ok = costEquivalentKey(node.Stats, key, r)
-		if !ok || !reference.DenseRemote.Known || !reference.DeclaredRemote.Known {
-			result.Reason = "reference-cost-unknown"
-			return result
-		}
-		result.Keys = append(result.Keys, reference)
-		break
+		r.owners = append(r.owners, w.Id)
 	}
-	if len(result.Keys) == 0 {
-		result.Reason = "reference-key-unknown"
-		return result
+	if !slices.Contains(r.owners, local) {
+		return node
 	}
-	best := reference
-	result.Reason = "no-dominating-range-key-scenario"
-	for _, key := range r.RangeKeys {
-		if key.Selected || !key.Probe.Known || !key.NDV.Known || key.NDV.Value < plan2.ShuffleThreshHoldOfNDV {
+	po, ok := stageOwners(probe, workers)
+	if !ok || len(po) < 2 {
+		return node
+	}
+	if _, ok := stageOwners(build, workers); !ok {
+		return node
+	}
+	limit := c.localQueryRemaining()
+	if limit == 0 {
+		return node
+	}
+	r.probe, r.build = projectInput(left), projectInput(right)
+	r.buildRiskRows = r.build.Rows
+	if bound, ok := plan2.ResidualInequalityBuildCapacityBound(q, right.NodeId); ok && r.build.Rows.Known && finiteEstimate(bound) {
+		r.buildRiskRows = physical.Known(max(r.build.Rows.Value, bound))
+	}
+	keys := joinRangeKeys(q, node, left, right, probe, build, workers)
+	return r.chooseKey(q, node, keys, physical.Known(float64(limit)))
+}
+
+// The reference is the incumbent; rank only alternatives we can actually
+// lower. No second trial policy runs alongside the real selector.
+func (r rangeInputs) chooseKey(q *plan.Query, node *plan.Node, keys []joinRangeKey, limit physical.Quantity) *plan.Node {
+	ref := int(node.Stats.HashmapStats.ShuffleColIdx)
+	idx := slices.IndexFunc(keys, func(k joinRangeKey) bool { return k.Condition == ref })
+	if idx < 0 || len(keys) < 2 {
+		return node
+	}
+	best, ok := r.cost(node.Stats, keys[idx])
+	if !ok || !best.Remote.Dense.Known || !best.Remote.Declared.Known {
+		return node
+	}
+	selected := node
+	for _, key := range keys {
+		if key.Condition == ref || !key.Probe.Known || !key.Build.Known || !key.NDV.Known || key.NDV.Value < plan2.ShuffleThreshHoldOfNDV {
 			continue
 		}
 		candidate := equivalentRangeKeyNode(q, node, key)
 		if candidate == nil {
 			continue
 		}
-		work, ok := costEquivalentKey(candidate.Stats, key, r)
-		if !ok {
-			continue
-		}
-		result.Keys = append(result.Keys, work)
-		if work.Probe.UsesRangeScenario && work.DenseRemote.Known && work.DeclaredRemote.Known &&
-			work.RiskResidentPerOwner.Known && work.AllRowsSingleBucket.Known &&
-			work.Probe.PeakBucketFraction < 1 && work.Build.PeakBucketFraction < 1 &&
-			work.DenseRemote.Value < best.DenseRemote.Value && work.DeclaredRemote.Value < best.DeclaredRemote.Value {
-			best = work
-			result.Selected = key.Condition
-			result.Reason = "conditional-transfer-savings"
+		work, ok := r.cost(candidate.Stats, key)
+		if ok && work.PreferTo(best, limit) {
+			best, selected = work, candidate
 		}
 	}
-	return result
+	if selected != node {
+		selected.OnList = plan2.DeepCopyExprList(node.OnList)
+		if !plan2.IsEquiJoinCondition(selected.OnList[selected.Stats.HashmapStats.ShuffleColIdx]) {
+			return node
+		}
+	}
+	return selected
 }
 
 // Existing consumers of a reused shuffle layout have already planned its
 // key. Until general property propagation can replan them, do not alter it.
-func equivalentShuffleLegality(q *plan.Query, node *plan.Node) string {
+func canChangeRangeKey(q *plan.Query, node *plan.Node) bool {
 	h := node.GetStats().GetHashmapStats()
 	if q == nil || h == nil || !h.Shuffle || h.ShuffleMethod != plan.ShuffleMethod_Normal ||
 		h.ShuffleTypeForMultiCN != plan.ShuffleTypeForMultiCN_Simple || node.JoinType != plan.Node_INNER ||
 		node.IsRightJoin || node.Limit != nil || node.Offset != nil || len(node.OrderBy) != 0 {
-		return "not-ordinary-inner-range-shuffle"
+		return false
 	}
 	if len(node.RuntimeFilterBuildList) != 1 || len(node.RuntimeFilterProbeList) != 1 {
-		return "unproved-shuffle-ready-dependency"
+		return false
 	}
 	a, b := node.RuntimeFilterBuildList[0], node.RuntimeFilterProbeList[0]
 	if a == nil || b == nil || a.Tag != b.Tag || a.Expr != nil || b.Expr != nil || a.BuildExpr != nil || b.BuildExpr != nil {
-		return "not-key-independent-shuffle-ready-dependency"
+		return false
 	}
 	for _, parent := range q.Nodes {
 		if parent == nil || !slices.Contains(parent.Children, node.NodeId) {
@@ -116,16 +137,16 @@ func equivalentShuffleLegality(q *plan.Query, node *plan.Node) string {
 		}
 		p := parent.GetStats().GetHashmapStats()
 		if p != nil && p.Shuffle && p.ShuffleMethod == plan.ShuffleMethod_Reuse {
-			return "consumer-reuses-reference-layout"
+			return false
 		}
 	}
-	return ""
+	return true
 }
 
 // Construct only the candidate routing metadata, preserving all join
 // predicates and logical statistics. The scan's range metadata already uses
 // the same representation consumed by constructShuffleOperatorForJoin.
-func equivalentRangeKeyNode(q *plan.Query, node *plan.Node, key joinRangeKeyReview) *plan.Node {
+func equivalentRangeKeyNode(q *plan.Query, node *plan.Node, key joinRangeKey) *plan.Node {
 	id := key.Probe.ScanNode
 	if q == nil || node == nil || node.GetStats().GetHashmapStats() == nil || !key.NDV.Known ||
 		!key.Probe.Known || id < 0 || int(id) >= len(q.Nodes) || key.Condition < 0 || key.Condition >= len(node.OnList) {
@@ -145,38 +166,8 @@ func equivalentRangeKeyNode(q *plan.Query, node *plan.Node, key joinRangeKeyRevi
 	return &copyNode
 }
 
-// applyEquivalentShuffleTrial is the executable private consumer. A logical
-// plan can be compiled again with different workers: never change its original
-// shuffle annotations or predicate orientation in place.
-func applyEquivalentShuffleTrial(q *plan.Query, node *plan.Node, r joinBoundaryReview) *plan.Node {
-	return applyEquivalentShuffleKey(q, node, r, r.EquivalentKeys.Selected)
-}
-
-func applyEquivalentShuffleKey(q *plan.Query, node *plan.Node, r joinBoundaryReview, selected int) *plan.Node {
-	d := r.EquivalentKeys
-	if r.SkipReason != "" || d.Reference == selected || selected < 0 || equivalentShuffleLegality(q, node) != "" ||
-		int(node.Stats.HashmapStats.ShuffleColIdx) != d.Reference {
-		return node
-	}
-	for _, key := range r.RangeKeys {
-		if key.Condition != selected {
-			continue
-		}
-		candidate := equivalentRangeKeyNode(q, node, key)
-		if candidate == nil {
-			return node
-		}
-		candidate.OnList = plan2.DeepCopyExprList(node.OnList)
-		if !plan2.IsEquiJoinCondition(candidate.OnList[key.Condition]) {
-			return node
-		}
-		return candidate
-	}
-	return node
-}
-
-func costEquivalentKey(stats *plan.Stats, key joinRangeKeyReview, r joinBoundaryReview) (physical.EquivalentRangeKeyCost, bool) {
-	owners, lanes := len(r.TargetOwners), r.Dop
+func (r rangeInputs) cost(stats *plan.Stats, key joinRangeKey) (physical.EquivalentRangeKeyCost, bool) {
+	owners, lanes := len(r.owners), r.lanes
 	buckets := owners * lanes
 	h := stats.GetHashmapStats()
 	signed, unsigned := routing.RangeBoundaries(types.T(key.Type), stats, buckets)
@@ -184,38 +175,21 @@ func costEquivalentKey(stats *plan.Stats, key joinRangeKeyReview, r joinBoundary
 	if !ok {
 		return physical.EquivalentRangeKeyCost{}, false
 	}
-	work := physical.EquivalentRangeKeyCost{Condition: key.Condition,
-		Probe: rangeKeySide(key.Probe, target, r.TargetOwners, lanes),
-		Build: rangeKeySide(key.Build, target, r.TargetOwners, lanes)}
-	work.DenseRemote = equivalentRemotePayload(r.Probe, r.Build, work, false)
-	work.DeclaredRemote = equivalentRemotePayload(r.Probe, r.Build, work, true)
-	if r.CapacityScenarioRows.Known {
+	work := physical.EquivalentRangeKeyCost{
+		Probe: rangeKeySide(key.Probe, target, r.owners, lanes),
+		Build: rangeKeySide(key.Build, target, r.owners, lanes)}
+	work.Remote = r.probe.payload().Scale(work.Probe.RemoteFraction).Add(r.build.payload().Scale(work.Build.RemoteFraction))
+	if r.buildRiskRows.Known {
 		// Scenario component projection: charge each lane as if it held the
 		// busiest bucket. It is not a bound on a real skewed build or on peak
 		// query memory. Also expose the key-independent one-bucket risk case.
-		rows := r.CapacityScenarioRows.Value * work.Build.PeakBucketFraction * float64(lanes)
-		if finiteReviewValue(rows) {
-			work.RiskResidentPerOwner = reviewBuildResident(physical.Known(rows), r.Build.DeclaredRowBytes, lanes, lanes)
+		rows := r.buildRiskRows.Value * work.Build.PeakBucketFraction * float64(lanes)
+		if finiteEstimate(rows) {
+			work.RiskResidentPerOwner = buildResident(physical.Known(rows), r.build.DeclaredRowBytes, lanes, lanes)
 		}
-		work.AllRowsSingleBucket = reviewBuildResident(r.CapacityScenarioRows, r.Build.DeclaredRowBytes, 1, 1)
+		work.AllRowsSingleBucket = buildResident(r.buildRiskRows, r.build.DeclaredRowBytes, 1, 1)
 	}
 	return work, true
-}
-
-func equivalentRemotePayload(probe, build joinReviewInput, work physical.EquivalentRangeKeyCost, declared bool) physical.Quantity {
-	pw, bw := probe.DenseRowBytes, build.DenseRowBytes
-	if declared {
-		pw, bw = probe.DeclaredRowBytes, build.DeclaredRowBytes
-	}
-	a, b := reviewPayload(probe.Rows, pw), reviewPayload(build.Rows, bw)
-	if !a.Known || !b.Known {
-		return physical.Quantity{}
-	}
-	v := a.Value*work.Probe.RemoteFraction + b.Value*work.Build.RemoteFraction
-	if !finiteReviewValue(v) {
-		return physical.Quantity{}
-	}
-	return physical.Known(v)
 }
 
 func rangeKeySide(source scanRangeAffinity, target physical.IntegralRangeLayout, owners []string, lanes int) physical.RangeKeySideCost {

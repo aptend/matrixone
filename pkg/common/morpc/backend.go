@@ -1287,7 +1287,7 @@ func (rb *remoteBackend) resetConn(phase connectPhase) error {
 	}()
 
 	wait := time.Second
-	sleep := connectRetryTick
+	var earlyRetry time.Duration
 	for attempt := 1; ; attempt++ {
 		if !rb.running() {
 			return backendClosed
@@ -1311,12 +1311,19 @@ func (rb *remoteBackend) resetConn(phase connectPhase) error {
 		attemptTimeout := min(rb.options.connectAttemptTimeout, remaining)
 		retryWait := wait
 		if limit := rb.options.initialDialTimeout; phase == initialConnect && attempt == 1 &&
-			limit > 0 && limit <= attemptTimeout && limit <= (remaining-sleep)/2 {
+			limit > 0 && limit <= attemptTimeout && limit <= (remaining-connectRetryTick)/2 {
 			attemptTimeout = limit
-			if rb.options.fastExpansionProbe {
-				attemptTimeout = min(attemptTimeout, connectRetryTick)
+			// Fit two probes and their intervening backoff in the original
+			// first attempt. Keep the regular retry on its original schedule
+			// even if the peer stays unreachable through both probes.
+			if rb.options.fastExpansionProbe && limit >= 3*connectRetryTick {
+				attemptTimeout = connectRetryTick
+				earlyRetry = limit - attemptTimeout - connectRetryTick
 			}
-			retryWait = sleep
+			retryWait = connectRetryTick
+		} else if attempt == 2 && earlyRetry > 0 {
+			attemptTimeout = min(attemptTimeout, earlyRetry)
+			retryWait = connectRetryTick
 		}
 		err := rb.conn.Connect(rb.remote, attemptTimeout)
 		finished := rb.options.connectNow()
@@ -1367,7 +1374,7 @@ func (rb *remoteBackend) resetConn(phase connectPhase) error {
 				rb.metrics.observeBackendError(rb.remote, "connect", err)
 				return err
 			}
-			delay := sleep
+			delay := connectRetryTick
 			if delay > remaining {
 				delay = remaining
 			}

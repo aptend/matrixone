@@ -2866,8 +2866,8 @@ func TestBackendInitialDialRecoveryAfterTimeout(t *testing.T) {
 }
 
 func TestExpansionProbeBudget(t *testing.T) {
-	// Fast-path evidence is per peer, and never enables a split the original
-	// budget could not afford. A retry still has the full per-attempt cap.
+	// Fast-path evidence never enables a split the original budget could
+	// not afford. Losing both probes must not postpone the regular retry.
 	const ms = time.Millisecond
 	fast := &backendGeneration{fastDial: true}
 	require.Nil(t, fast.initialDialOption(false))
@@ -2876,17 +2876,22 @@ func TestExpansionProbeBudget(t *testing.T) {
 	limit := WithBackendConnectAttemptTimeout(time.Second)
 	for _, tc := range []struct {
 		total, first time.Duration
+		failures     int
 		want         []time.Duration
+		elapsed      time.Duration
 	}{
-		{5 * time.Second, time.Second, []time.Duration{200 * ms, time.Second}},
-		{5 * time.Second, 100 * ms, []time.Duration{100 * ms, time.Second}},
-		{5 * time.Second, 0, []time.Duration{time.Second, time.Second}},
-		{2 * time.Second, time.Second, []time.Duration{time.Second}},
+		{5 * time.Second, time.Second, 1, []time.Duration{200 * ms, 600 * ms}, 400 * ms},
+		{5 * time.Second, time.Second, 3, []time.Duration{200 * ms, 600 * ms, time.Second, time.Second}, 3200 * ms},
+		{5 * time.Second, 100 * ms, 1, []time.Duration{100 * ms, time.Second}, 300 * ms},
+		{5 * time.Second, 0, 1, []time.Duration{time.Second, time.Second}, 2 * time.Second},
+		{2 * time.Second, time.Second, 0, []time.Duration{time.Second}, 0},
 	} {
-		rb, conn, _ := newConnectTimeoutTestBackend(t, 0, 1, limit,
+		rb, conn, clock := newConnectTimeoutTestBackend(t, 0, tc.failures, limit,
 			WithBackendConnectTimeout(tc.total), WithBackendInitialDialTimeout(tc.first), probe)
-		_ = rb.resetConn(initialConnect)
+		start := clock.Now()
+		require.NoError(t, rb.resetConn(initialConnect))
 		require.Equal(t, tc.want, conn.connectTimeouts())
+		require.Equal(t, tc.elapsed, clock.Now().Sub(start))
 	}
 }
 

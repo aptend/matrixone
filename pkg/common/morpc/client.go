@@ -1437,9 +1437,8 @@ type backendGeneration struct {
 }
 
 // Independent exclusive connections share the caller's overall wait budget.
-// After a fast publication, limit just the expansion's first probe: several
-// lost dials in succession would otherwise each cost the full attempt timeout.
-// Later attempts still use their configured cap. Called with c.mu held.
+// After a fast publication, allow one early retry within the first dial
+// window. Regular retries keep their configured cap. Called with c.mu held.
 func (g *backendGeneration) initialDialOption(expanding bool) BackendOption {
 	if g.connectTimedOut {
 		// Preserve recovery for slow peers after exhausting the connect budget.

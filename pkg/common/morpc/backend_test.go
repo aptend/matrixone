@@ -2801,6 +2801,7 @@ func TestBackendInitialDialBudget(t *testing.T) {
 				require.ErrorIs(t, definitiveBackendCreateError(err), err)
 			} else {
 				require.NoError(t, err)
+				require.Equal(t, tc.dialTime < connectRetryTick, rb.fastInitialDial)
 			}
 			require.Equal(t, tc.want, conn.connectTimeouts())
 			require.Equal(t, tc.elapsed, clock.Now().Sub(start))
@@ -2892,6 +2893,7 @@ func TestExpansionProbeBudget(t *testing.T) {
 		require.NoError(t, rb.resetConn(initialConnect))
 		require.Equal(t, tc.want, conn.connectTimeouts())
 		require.Equal(t, tc.elapsed, clock.Now().Sub(start))
+		require.True(t, rb.fastInitialDial, "prior attempts must not count towards handshake latency")
 	}
 }
 

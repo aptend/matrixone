@@ -221,6 +221,7 @@ type remoteBackend struct {
 	cancelOnce      sync.Once
 	pingTimer       *time.Timer
 	livenessEpoch   time.Time
+	fastInitialDial bool // successful attempt only, immutable after creation
 
 	options struct {
 		hasPayloadResponse    bool
@@ -1337,6 +1338,11 @@ func (rb *remoteBackend) resetConn(phase connectPhase) error {
 				zap.Duration("remaining-budget", max(0, deadline.Sub(finished))))
 		}
 		if err == nil {
+			if phase == initialConnect {
+				// A lost attempt and its backoff say nothing about the latency
+				// of the successful handshake used for subsequent expansion.
+				rb.fastInitialDial = finished.Sub(dialStart) < connectRetryTick
+			}
 			if ce := rb.logger.Check(zap.DebugLevel, "connect to remote succeed"); ce != nil {
 				ce.Write(attemptFields()...)
 			}

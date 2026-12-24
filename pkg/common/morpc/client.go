@@ -1341,8 +1341,7 @@ func (c *client) createBackendForClaimedState(
 
 	// Perform factory I/O outside the client lock.
 	b, err := c.doCreate(state.ctx, backend, dial)
-	finished := time.Now()
-	state.markCompleted(finished)
+	state.markCompleted(time.Now())
 
 	// Re-acquire lock to add to pool, validating limits again.
 	c.mu.Lock()
@@ -1396,7 +1395,8 @@ func (c *client) createBackendForClaimedState(
 	// Add to pool with proper bookkeeping (same as existing creation path)
 	c.mu.backends[backend] = append(c.mu.backends[backend], b)
 	state.generation.connectTimedOut = false
-	state.generation.fastDial = finished.Sub(state.startedAt) < connectRetryTick
+	rb, measured := b.(*remoteBackend)
+	state.generation.fastDial = measured && rb.fastInitialDial
 	// Waiters share the head. If its companion won, invalidate the busy
 	// pool snapshot and let them select the new backend through normal admission.
 	if head := c.mu.creating[backend]; head != state {
@@ -1433,7 +1433,7 @@ type backendGeneration struct {
 	// Protected by c.mu. Suppress the optional first-dial split for this
 	// remote after budget exhaustion until a backend is published or reset.
 	connectTimedOut bool
-	fastDial        bool // last published factory call completed within one retry tick
+	fastDial        bool // last published connection's handshake took less than one tick
 }
 
 // Independent exclusive connections share the caller's overall wait budget.

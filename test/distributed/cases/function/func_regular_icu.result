@@ -533,6 +533,46 @@ REGEXP_INSTR(@regexp_range_dotted_i, '#[a-z][[:digit:]]$', 1, 1, 0, 'i') = 0 AS 
 REGEXP_REPLACE(@regexp_range_dotted_i, '#[a-z][[:digit:]]$', 'X', 1, 0, 'i') = @regexp_range_dotted_i AS ordinary_dotted_replace;
 ➤ ordinary_range_substr[-6,8,0]  ¦  large_range_instr[-6,8,0]  ¦  ordinary_range_replace[-6,8,0]  ¦  large_range_replace[-6,8,0]  ¦  ordinary_dotted_instr[-6,8,0]  ¦  ordinary_dotted_replace[-6,8,0]  𝄀
 1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1
+SET @regexp_set_dotted_i = CONCAT('#', CONVERT(UNHEX('C4B0') USING utf8mb4), '1');
+SET @regexp_set_large_dotted_i = CONCAT(REPEAT('x', 1048576), @regexp_set_dotted_i);
+SELECT REGEXP_LIKE(@regexp_set_dotted_i, '#[ij][[:digit:]]$', 'i') AS ordinary_dotted_set,
+REGEXP_LIKE(@regexp_set_large_dotted_i, '#[ij][[:digit:]]$', 'i') AS large_dotted_set,
+REGEXP_LIKE(@regexp_set_dotted_i, '#[i-j][[:digit:]]$', 'i') AS ordinary_dotted_set_range,
+REGEXP_LIKE(@regexp_set_large_dotted_i, '#[i-j][[:digit:]]$', 'i') AS large_dotted_set_range,
+REGEXP_LIKE('#I1', '#[ij][[:digit:]]$', 'i') AS ordinary_ascii_set,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), '#I1'), '#[ij][[:digit:]]$', 'i') AS large_ascii_set,
+REGEXP_LIKE('#a1', '#[ij][[:digit:]]$', 'i') AS ordinary_unrelated_set,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), '#a1'), '#[ij][[:digit:]]$', 'i') AS large_unrelated_set;
+➤ ordinary_dotted_set[-6,8,0]  ¦  large_dotted_set[-6,8,0]  ¦  ordinary_dotted_set_range[-6,8,0]  ¦  large_dotted_set_range[-6,8,0]  ¦  ordinary_ascii_set[-6,8,0]  ¦  large_ascii_set[-6,8,0]  ¦  ordinary_unrelated_set[-6,8,0]  ¦  large_unrelated_set[-6,8,0]  𝄀
+0  ¦  0  ¦  0  ¦  0  ¦  1  ¦  1  ¦  0  ¦  0
+SELECT REGEXP_LIKE(@regexp_set_dotted_i, '#[^ij][[:digit:]]$', 'i') AS ordinary_dotted_set_complement,
+REGEXP_LIKE(@regexp_set_large_dotted_i, '#[^ij][[:digit:]]$', 'i') AS large_dotted_set_complement,
+REGEXP_LIKE(@regexp_set_dotted_i, '#[^i-j][[:digit:]]$', 'i') AS ordinary_dotted_range_set_complement,
+REGEXP_LIKE(@regexp_set_large_dotted_i, '#[^i-j][[:digit:]]$', 'i') AS large_dotted_range_set_complement,
+REGEXP_LIKE('#I1', '#[^ij][[:digit:]]$', 'i') AS ordinary_ascii_set_complement,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), '#I1'), '#[^ij][[:digit:]]$', 'i') AS large_ascii_set_complement,
+REGEXP_LIKE('#a1', '#[^ij][[:digit:]]$', 'i') AS ordinary_unrelated_set_complement,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), '#a1'), '#[^ij][[:digit:]]$', 'i') AS large_unrelated_set_complement;
+➤ ordinary_dotted_set_complement[-6,8,0]  ¦  large_dotted_set_complement[-6,8,0]  ¦  ordinary_dotted_range_set_complement[-6,8,0]  ¦  large_dotted_range_set_complement[-6,8,0]  ¦  ordinary_ascii_set_complement[-6,8,0]  ¦  large_ascii_set_complement[-6,8,0]  ¦  ordinary_unrelated_set_complement[-6,8,0]  ¦  large_unrelated_set_complement[-6,8,0]  𝄀
+1  ¦  1  ¦  1  ¦  1  ¦  0  ¦  0  ¦  1  ¦  1
+SELECT REGEXP_LIKE('#I1', '#[ij][[:digit:]]$', 'c') AS ordinary_sensitive_set,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), '#I1'), '#[ij][[:digit:]]$', 'c') AS large_sensitive_set,
+REGEXP_LIKE('#i1', '#[ij][[:digit:]]$', 'c') AS ordinary_sensitive_set_member,
+REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), '#i1'), '#[ij][[:digit:]]$', 'c') AS large_sensitive_set_member,
+REGEXP_LIKE(X'234931', _binary '#[ij][[:digit:]]$', 'i') AS ordinary_binary_ascii_set,
+REGEXP_LIKE(X'23C4B031', _binary '#[ij][[:digit:]]$', 'i') AS ordinary_binary_dotted_set,
+REGEXP_LIKE(@regexp_set_dotted_i, '(?=#[ij][[:digit:]]$)#[ij][[:digit:]]$', 'i') AS genuine_set_engine,
+REGEXP_LIKE(@regexp_set_dotted_i, '(?i)#[ij][[:digit:]]$', '') AS inline_dotted_set;
+➤ ordinary_sensitive_set[-6,8,0]  ¦  large_sensitive_set[-6,8,0]  ¦  ordinary_sensitive_set_member[-6,8,0]  ¦  large_sensitive_set_member[-6,8,0]  ¦  ordinary_binary_ascii_set[-6,8,0]  ¦  ordinary_binary_dotted_set[-6,8,0]  ¦  genuine_set_engine[-6,8,0]  ¦  inline_dotted_set[-6,8,0]  𝄀
+0  ¦  0  ¦  1  ¦  1  ¦  1  ¦  0  ¦  1  ¦  0
+SELECT REGEXP_SUBSTR('#I1', '#[ij][[:digit:]]$', 1, 1, 'i') = '#I1' AS ordinary_set_substr,
+REGEXP_INSTR(CONCAT(REPEAT('x', 1048576), '#I1'), '#[ij][[:digit:]]$', 1, 1, 0, 'i') = 1048577 AS large_set_instr,
+REGEXP_REPLACE('#I1', '#[ij][[:digit:]]$', 'X', 1, 0, 'i') = 'X' AS ordinary_set_replace,
+REGEXP_REPLACE(CONCAT(REPEAT('x', 1048576), '#I1'), '#[ij][[:digit:]]$', 'X', 1, 0, 'i') = CONCAT(REPEAT('x', 1048576), 'X') AS large_set_replace,
+REGEXP_INSTR(@regexp_set_dotted_i, '#[ij][[:digit:]]$', 1, 1, 0, 'i') = 0 AS ordinary_dotted_set_instr,
+REGEXP_REPLACE(@regexp_set_dotted_i, '#[ij][[:digit:]]$', 'X', 1, 0, 'i') = @regexp_set_dotted_i AS ordinary_dotted_set_replace;
+➤ ordinary_set_substr[-6,8,0]  ¦  large_set_instr[-6,8,0]  ¦  ordinary_set_replace[-6,8,0]  ¦  large_set_replace[-6,8,0]  ¦  ordinary_dotted_set_instr[-6,8,0]  ¦  ordinary_dotted_set_replace[-6,8,0]  𝄀
+1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1
 PREPARE regexp_posix_large_rebind FROM 'SELECT REGEXP_LIKE(?, ?) AS large_prepared';
 SET @regexp_posix_large_pattern = '[[:alpha:]]$';
 EXECUTE regexp_posix_large_rebind USING @large_posix_alpha, @regexp_posix_large_pattern;

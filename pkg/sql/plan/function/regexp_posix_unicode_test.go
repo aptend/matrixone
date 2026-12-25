@@ -1519,3 +1519,178 @@ func TestRegexpPosixUnicodeFoldedLiteralRangesAcrossSubjectSizes(t *testing.T) {
 	})
 	require.Equal(t, beforeActiveBytes, regexp2ActiveSubjectBytes.Load())
 }
+
+func TestRegexpPosixUnicodeFoldedLiteralSetsAcrossSubjectSizes(t *testing.T) {
+	beforeActiveBytes := regexp2ActiveSubjectBytes.Load()
+	rs := newOpBuiltInRegexp().regMap
+	prefix := strings.Repeat("x", regexp2MaxSubjectBytes)
+	const literalSet = `#[ij][[:digit:]]$`
+	const literalRange = `#[i-j][[:digit:]]$`
+	runBoth := func(name, pattern, suffix, matchType string, want bool) {
+		t.Run(name+"_ordinary", func(t *testing.T) {
+			require.False(t, useLargeSubjectRE2ForUnicodePOSIX(pattern, suffix, false))
+			got, err := rs.regularMatchWithPureMatchType(pattern, suffix, false, matchType)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+		t.Run(name+"_large", func(t *testing.T) {
+			subject := prefix + suffix
+			require.True(t, useLargeSubjectRE2ForUnicodePOSIX(pattern, subject, false))
+			got, err := rs.regularMatchWithPureMatchType(pattern, subject, false, matchType)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
+
+	for _, tc := range []struct {
+		name      string
+		pattern   string
+		suffix    string
+		matchType string
+		want      bool
+	}{
+		{name: "set_dotted_i", pattern: literalSet, suffix: "#İ1", matchType: "i", want: false},
+		{name: "set_ascii_I", pattern: literalSet, suffix: "#I1", matchType: "i", want: true},
+		{name: "set_ascii_J", pattern: literalSet, suffix: "#J1", matchType: "i", want: true},
+		{name: "set_unrelated", pattern: literalSet, suffix: "#a1", matchType: "i", want: false},
+		{name: "complement_set_dotted_i", pattern: `#[^ij][[:digit:]]$`, suffix: "#İ1", matchType: "i", want: true},
+		{name: "complement_set_ascii_I", pattern: `#[^ij][[:digit:]]$`, suffix: "#I1", matchType: "i", want: false},
+		{name: "complement_set_unrelated", pattern: `#[^ij][[:digit:]]$`, suffix: "#a1", matchType: "i", want: true},
+		{name: "range_dotted_i", pattern: literalRange, suffix: "#İ1", matchType: "i", want: false},
+		{name: "range_ascii_I", pattern: literalRange, suffix: "#I1", matchType: "i", want: true},
+		{name: "complement_range_dotted_i", pattern: `#[^i-j][[:digit:]]$`, suffix: "#İ1", matchType: "i", want: true},
+		{name: "singleton_dotted_i", pattern: `#[i][[:digit:]]$`, suffix: "#İ1", matchType: "i", want: false},
+		{name: "singleton_complement_dotted_i", pattern: `#[^i][[:digit:]]$`, suffix: "#İ1", matchType: "i", want: true},
+		{name: "escaped_set_dotted_i", pattern: `#[\x69\x6A][[:digit:]]$`, suffix: "#İ1", matchType: "i", want: false},
+		{name: "escaped_set_ascii_I", pattern: `#[\x69\x6A][[:digit:]]$`, suffix: "#I1", matchType: "i", want: true},
+		{name: "escaped_complement_dotted_i", pattern: `#[^\x69\x6A][[:digit:]]$`, suffix: "#İ1", matchType: "i", want: true},
+		{name: "mixed_range_dotted_i", pattern: `#[i-j@][[:digit:]]$`, suffix: "#İ1", matchType: "i", want: false},
+		{name: "mixed_range_literal_at", pattern: `#[i-j@][[:digit:]]$`, suffix: "#@1", matchType: "i", want: true},
+		{name: "set_ascii_I_sensitive", pattern: literalSet, suffix: "#I1", want: false},
+		{name: "set_ascii_i_sensitive", pattern: literalSet, suffix: "#i1", want: true},
+	} {
+		runBoth(tc.name, tc.pattern, tc.suffix, tc.matchType, tc.want)
+	}
+	runBoth("inline_fold_dotted_i", `(?i)#[ij][[:digit:]]$`, "#İ1", "", false)
+	runBoth("scoped_fold_disabled_ascii_I", `(?i:(?-i:#[ij]))[[:digit:]]$`, "#I1", "i", false)
+	runBoth("scoped_fold_disabled_ascii_i", `(?i:(?-i:#[ij]))[[:digit:]]$`, "#i1", "i", true)
+
+	t.Run("binary_controls", func(t *testing.T) {
+		for _, tc := range []struct {
+			suffix string
+			want   bool
+		}{
+			{suffix: "#I1", want: true}, {suffix: "#i1", want: true},
+			{suffix: "#J1", want: true}, {suffix: "#İ1", want: false},
+		} {
+			for _, large := range []bool{false, true} {
+				subject := tc.suffix
+				if large {
+					subject = prefix + subject
+				}
+				got, err := rs.regularMatchWithPureMatchType(literalSet, subject, true, "i")
+				require.NoError(t, err)
+				require.Equal(t, tc.want, got)
+			}
+		}
+	})
+
+	t.Run("genuine_compatibility_engine", func(t *testing.T) {
+		pattern := `(?=#[ij][[:digit:]]$)#[ij][[:digit:]]$`
+		got, err := rs.regularMatchWithPureMatchType(pattern, "#İ1", false, "i")
+		require.NoError(t, err)
+		require.True(t, got)
+		require.False(t, useLargeSubjectRE2ForUnicodePOSIX(pattern, prefix+"#İ1", false))
+		_, err = rs.regularMatchWithPureMatchType(pattern, prefix+"#İ1", false, "i")
+		require.ErrorContains(t, err, "regular expression subject exceeds the maximum supported size")
+	})
+
+	t.Run("consumers_and_cache", func(t *testing.T) {
+		for _, large := range []bool{false, true} {
+			name := "ordinary"
+			subject := "#I1"
+			if large {
+				name = "large"
+				subject = prefix + subject
+			}
+			t.Run(name, func(t *testing.T) {
+				matched, got, err := rs.regularSubstrWithMatchType(literalSet, subject, 1, 1, false, "i")
+				require.NoError(t, err)
+				require.True(t, matched)
+				require.Equal(t, "#I1", got)
+				at, err := rs.regularInstrWithMatchType(literalSet, subject, 1, 1, 0, false, "i")
+				require.NoError(t, err)
+				require.Equal(t, int64(len(subject)-len("#I1")+1), at)
+				replaced, err := rs.regularReplaceWithMatchType(literalSet, subject, "X", 1, 0, false, "i")
+				require.NoError(t, err)
+				require.Equal(t, subject[:len(subject)-len("#I1")]+"X", replaced)
+			})
+		}
+		for _, large := range []bool{false, true} {
+			subject := "#İ1"
+			if large {
+				subject = prefix + subject
+			}
+			matched, _, err := rs.regularSubstrWithMatchType(literalSet, subject, 1, 1, false, "i")
+			require.NoError(t, err)
+			require.False(t, matched)
+			at, err := rs.regularInstrWithMatchType(literalSet, subject, 1, 1, 0, false, "i")
+			require.NoError(t, err)
+			require.Zero(t, at)
+			replaced, err := rs.regularReplaceWithMatchType(literalSet, subject, "X", 1, 0, false, "i")
+			require.NoError(t, err)
+			require.Equal(t, subject, replaced)
+		}
+		key := regexpCacheKey{pattern: literalSet, matchType: "i"}
+		matcher := rs.icu[key]
+		require.NotNil(t, matcher)
+		expression := matcher.expression
+		cacheEntries := len(rs.icu)
+		for range 3 {
+			matched, err := rs.regularMatchWithPureMatchType(literalSet, "#I1", false, "i")
+			require.NoError(t, err)
+			require.True(t, matched)
+		}
+		require.Same(t, matcher, rs.icu[key])
+		require.Equal(t, expression, rs.icu[key].expression)
+		require.Len(t, rs.icu, cacheEntries)
+		require.Contains(t, rs.mp, regexpCacheKey{pattern: literalSet, matchType: "i", largeSubjectRE2: true})
+	})
+
+	t.Run("threshold_and_limits", func(t *testing.T) {
+		exact := strings.Repeat("x", regexp2MaxSubjectBytes-len("#i1")) + "#i1"
+		require.Len(t, exact, regexp2MaxSubjectBytes)
+		require.False(t, useLargeSubjectRE2ForUnicodePOSIX(literalSet, exact, false))
+		_, err := rs.regularMatchWithPureMatchType(literalSet, exact, false, "i")
+		require.ErrorContains(t, err, "maximum supported backtracking state")
+		above := prefix + "#i1"
+		require.True(t, useLargeSubjectRE2ForUnicodePOSIX(literalSet, above, false))
+		got, err := rs.regularMatchWithPureMatchType(literalSet, above, false, "i")
+		require.NoError(t, err)
+		require.True(t, got)
+	})
+
+	t.Run("malformed_and_bounded", func(t *testing.T) {
+		for _, subject := range []string{"#i1", prefix + "#i1"} {
+			_, err := rs.regularMatchWithPureMatchType(`#[ij][[:digit:]`, subject, false, "i")
+			require.Error(t, err)
+		}
+		pattern := `(?i)` + strings.Repeat(`[ij]`, 32) + `[[:digit:]]$`
+		got, err := translateRegexp2Pattern(pattern, false)
+		require.NoError(t, err)
+		require.LessOrEqual(t, len(got), regexp2MaxTranslatedPatternBytes)
+	})
+
+	t.Run("translation", func(t *testing.T) {
+		got, err := translateRegexp2Pattern(`(?i)#[ij][[:digit:]]$`, false)
+		require.NoError(t, err)
+		require.Equal(t, `(?i)#(?-i:[\x{49}-\x{4A}\x{69}-\x{6A}])[\p{Nd}]$`, got)
+		got, err = translateRegexp2Pattern(`(?i)#[\d][[:digit:]]$`, false)
+		require.NoError(t, err)
+		require.Equal(t, `(?i)#[\d][\p{Nd}]$`, got)
+		got, err = translateRegexp2Pattern(`(?i)(?=#[ij][[:digit:]]$)#[ij][[:digit:]]$`, false)
+		require.NoError(t, err)
+		require.Equal(t, `(?i)(?=#[ij][\p{Nd}]$)#[ij][\p{Nd}]$`, got)
+	})
+	require.Equal(t, beforeActiveBytes, regexp2ActiveSubjectBytes.Load())
+}

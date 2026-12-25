@@ -964,6 +964,11 @@ func translateRegexp2PatternWithGraphemeAndRE2(
 	ungreedyStack := make([]bool, 0, 8)
 	caseInsensitive := ambientCaseInsensitive
 	caseInsensitiveStack := make([]bool, 0, 8)
+	// Patterns routed only for Unicode POSIX translation must also retain
+	// RE2's SimpleFold membership for literal ranges on the ordinary path.
+	unicodePOSIXOnly := !binary && !largeSubjectRE2 &&
+		requiresRegexp2PatternForDomain(pattern, false) &&
+		!requiresRegexp2PatternExceptUnicodePOSIX(pattern, false)
 	lastAtomStart := -1
 	groupIntroducer := false
 
@@ -1128,7 +1133,7 @@ func translateRegexp2PatternWithGraphemeAndRE2(
 			start := out.Len()
 			end, closed := regexpCharClassEndWithStatus(pattern, i)
 			classPattern, err := translateRegexp2CharClassForRE2(
-				pattern, i, end, binary, closed, largeSubjectRE2, caseInsensitive)
+				pattern, i, end, binary, closed, largeSubjectRE2, caseInsensitive, unicodePOSIXOnly)
 			if err != nil {
 				return "", err
 			}
@@ -1298,12 +1303,43 @@ func regexp2ClassHasCaseToken(pattern string, start, end int) bool {
 	return false
 }
 
+// regexp2ClassHasLiteralRange reports an unescaped hyphen with class members
+// on both sides. POSIX tokens and escapes are skipped as single members.
+func regexp2ClassHasLiteralRange(pattern string, start, end int) bool {
+	previousAtom := false
+	for i := start; i < end; {
+		if pattern[i] == '\\' {
+			length := regexpEscapeTokenLen(pattern, i)
+			if i+length > end {
+				length = end - i
+			}
+			i += length
+			previousAtom = true
+			continue
+		}
+		if pattern[i] == '[' {
+			if tokenEnd, ok := regexp2ClassTokenEnd(pattern, i); ok && tokenEnd <= end {
+				i = tokenEnd
+				previousAtom = true
+				continue
+			}
+		}
+		if pattern[i] == '-' && previousAtom && i+1 < end {
+			return true
+		}
+		previousAtom = true
+		i++
+	}
+	return false
+}
+
 func translateRegexp2CharClassForRE2(
 	pattern string,
 	start, end int,
 	binary, closed bool,
 	largeSubjectRE2 bool,
 	caseInsensitive bool,
+	unicodePOSIXOnly bool,
 ) (string, error) {
 	bodyStart := start + 1
 	outerNegated := false
@@ -1316,7 +1352,8 @@ func translateRegexp2CharClassForRE2(
 		bodyEnd--
 	}
 	foldCaseClass := !binary && !largeSubjectRE2 && caseInsensitive && closed &&
-		regexp2ClassHasCaseToken(pattern, bodyStart, bodyEnd)
+		(regexp2ClassHasCaseToken(pattern, bodyStart, bodyEnd) ||
+			(unicodePOSIXOnly && regexp2ClassHasLiteralRange(pattern, bodyStart, bodyEnd)))
 	if foldCaseClass && !outerNegated {
 		switch pattern[bodyStart:bodyEnd] {
 		case `[:^upper:]`:

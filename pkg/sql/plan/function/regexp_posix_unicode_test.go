@@ -1321,3 +1321,201 @@ func TestRegexpPosixUnicodeFoldedNamedClassMembershipAcrossSubjectSizes(t *testi
 	})
 	require.Equal(t, beforeActiveBytes, regexp2ActiveSubjectBytes.Load())
 }
+
+func TestRegexpPosixUnicodeFoldedLiteralRangesAcrossSubjectSizes(t *testing.T) {
+	beforeActiveBytes := regexp2ActiveSubjectBytes.Load()
+	rs := newOpBuiltInRegexp().regMap
+	prefix := strings.Repeat("x", regexp2MaxSubjectBytes)
+	const foldedRange = `#[a-z][[:digit:]]$`
+	const complementedRange = `#[^a-z][[:digit:]]$`
+	runBoth := func(name, pattern, suffix, matchType string, want bool) {
+		t.Run(name+"_ordinary", func(t *testing.T) {
+			require.False(t, useLargeSubjectRE2ForUnicodePOSIX(pattern, suffix, false))
+			got, err := rs.regularMatchWithPureMatchType(pattern, suffix, false, matchType)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+		t.Run(name+"_large", func(t *testing.T) {
+			subject := prefix + suffix
+			require.True(t, useLargeSubjectRE2ForUnicodePOSIX(pattern, subject, false))
+			got, err := rs.regularMatchWithPureMatchType(pattern, subject, false, matchType)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
+
+	for _, tc := range []struct {
+		name      string
+		pattern   string
+		suffix    string
+		matchType string
+		want      bool
+	}{
+		{name: "range_dotted_i", pattern: foldedRange, suffix: "#İ1", matchType: "i", want: false},
+		{name: "range_ascii_I", pattern: foldedRange, suffix: "#I1", matchType: "i", want: true},
+		{name: "range_ascii_i", pattern: foldedRange, suffix: "#i1", matchType: "i", want: true},
+		{name: "range_long_s", pattern: foldedRange, suffix: "#ſ1", matchType: "i", want: true},
+		{name: "range_kelvin", pattern: foldedRange, suffix: "#K1", matchType: "i", want: true},
+		{name: "range_dotless_i", pattern: foldedRange, suffix: "#ı1", matchType: "i", want: false},
+		{name: "range_unicode_e", pattern: foldedRange, suffix: "#é1", matchType: "i", want: false},
+		{name: "range_punctuation", pattern: foldedRange, suffix: "#@1", matchType: "i", want: false},
+		{name: "complement_dotted_i", pattern: complementedRange, suffix: "#İ1", matchType: "i", want: true},
+		{name: "complement_ascii_I", pattern: complementedRange, suffix: "#I1", matchType: "i", want: false},
+		{name: "complement_long_s", pattern: complementedRange, suffix: "#ſ1", matchType: "i", want: false},
+		{name: "complement_kelvin", pattern: complementedRange, suffix: "#K1", matchType: "i", want: false},
+		{name: "complement_dotless_i", pattern: complementedRange, suffix: "#ı1", matchType: "i", want: true},
+		{name: "complement_unicode_e", pattern: complementedRange, suffix: "#é1", matchType: "i", want: true},
+		{name: "complement_punctuation", pattern: complementedRange, suffix: "#@1", matchType: "i", want: true},
+		{name: "range_dotted_i_sensitive", pattern: foldedRange, suffix: "#İ1", matchType: "", want: false},
+		{name: "range_ascii_I_sensitive", pattern: foldedRange, suffix: "#I1", matchType: "", want: false},
+		{name: "range_long_s_sensitive", pattern: foldedRange, suffix: "#ſ1", matchType: "", want: false},
+		{name: "range_kelvin_sensitive", pattern: foldedRange, suffix: "#K1", matchType: "", want: false},
+		{name: "range_ascii_i_sensitive", pattern: foldedRange, suffix: "#i1", matchType: "", want: true},
+		{name: "complement_dotted_i_sensitive", pattern: complementedRange, suffix: "#İ1", matchType: "", want: true},
+		{name: "complement_ascii_I_sensitive", pattern: complementedRange, suffix: "#I1", matchType: "", want: true},
+		{name: "complement_long_s_sensitive", pattern: complementedRange, suffix: "#ſ1", matchType: "", want: true},
+		{name: "range_dotted_i_multiline", pattern: foldedRange, suffix: "#İ1", matchType: "im", want: false},
+	} {
+		runBoth(tc.name, tc.pattern, tc.suffix, tc.matchType, tc.want)
+	}
+	runBoth("inline_fold_dotted_i", `(?i)#[a-z][[:digit:]]$`, "#İ1", "", false)
+	runBoth("inline_fold_long_s", `(?i)#[a-z][[:digit:]]$`, "#ſ1", "", true)
+	runBoth("scoped_fold_disabled_ascii_I", `(?i:(?-i:#[a-z]))[[:digit:]]$`, "#I1", "i", false)
+	runBoth("scoped_fold_disabled_ascii_i", `(?i:(?-i:#[a-z]))[[:digit:]]$`, "#i1", "i", true)
+	runBoth("prior_alnum_long_s", `[[:alnum:]][[:digit:]]$`, "ſ1", "i", true)
+	runBoth("prior_alnum_inner_negated", `[[:^alnum:]][[:digit:]]$`, "ſ1", "i", false)
+	runBoth("prior_upper_long_s", `[[:upper:]][[:digit:]]$`, "ſ1", "i", true)
+	runBoth("prior_nbsp_space", `[[:space:]][[:digit:]]$`, "\u00a01", "i", true)
+
+	t.Run("binary_controls", func(t *testing.T) {
+		for _, tc := range []struct {
+			suffix string
+			want   bool
+		}{
+			{suffix: "#I1", want: true}, {suffix: "#i1", want: true},
+			{suffix: "#ſ1", want: false}, {suffix: "#İ1", want: false}, {suffix: "#K1", want: false},
+		} {
+			for _, large := range []bool{false, true} {
+				subject := tc.suffix
+				if large {
+					subject = prefix + subject
+				}
+				got, err := rs.regularMatchWithPureMatchType(foldedRange, subject, true, "i")
+				require.NoError(t, err)
+				require.Equal(t, tc.want, got)
+			}
+		}
+	})
+
+	t.Run("no_posix_engine_controls", func(t *testing.T) {
+		for _, tc := range []struct {
+			suffix string
+			want   bool
+		}{
+			{suffix: "#İ1", want: false}, {suffix: "#I1", want: true},
+			{suffix: "#ſ1", want: true}, {suffix: "#K1", want: true},
+		} {
+			for _, large := range []bool{false, true} {
+				subject := tc.suffix
+				if large {
+					subject = prefix + subject
+				}
+				require.False(t, useLargeSubjectRE2ForUnicodePOSIX(`#[a-z]1$`, subject, false))
+				got, err := rs.regularMatchWithPureMatchType(`#[a-z]1$`, subject, false, "i")
+				require.NoError(t, err)
+				require.Equal(t, tc.want, got)
+			}
+		}
+	})
+
+	t.Run("genuine_compatibility_engine", func(t *testing.T) {
+		pattern := `(?=#[a-z][[:digit:]]$)#[a-z][[:digit:]]$`
+		for _, suffix := range []string{"#İ1", "#ſ1"} {
+			got, err := rs.regularMatchWithPureMatchType(pattern, suffix, false, "i")
+			require.NoError(t, err)
+			require.True(t, got)
+			require.False(t, useLargeSubjectRE2ForUnicodePOSIX(pattern, prefix+suffix, false))
+			_, err = rs.regularMatchWithPureMatchType(pattern, prefix+suffix, false, "i")
+			require.ErrorContains(t, err, "regular expression subject exceeds the maximum supported size")
+		}
+	})
+
+	t.Run("consumers_and_cache", func(t *testing.T) {
+		for _, large := range []bool{false, true} {
+			name := "ordinary"
+			subject := "#ſ1"
+			if large {
+				name = "large"
+				subject = prefix + subject
+			}
+			t.Run(name, func(t *testing.T) {
+				matched, got, err := rs.regularSubstrWithMatchType(foldedRange, subject, 1, 1, false, "i")
+				require.NoError(t, err)
+				require.True(t, matched)
+				require.Equal(t, "#ſ1", got)
+				at, err := rs.regularInstrWithMatchType(foldedRange, subject, 1, 1, 0, false, "i")
+				require.NoError(t, err)
+				require.Equal(t, int64(len(subject)-len("#ſ1")+1), at)
+				replaced, err := rs.regularReplaceWithMatchType(foldedRange, subject, "X", 1, 0, false, "i")
+				require.NoError(t, err)
+				require.Equal(t, subject[:len(subject)-len("#ſ1")]+"X", replaced)
+			})
+		}
+		for _, large := range []bool{false, true} {
+			subject := "#İ1"
+			if large {
+				subject = prefix + subject
+			}
+			matched, _, err := rs.regularSubstrWithMatchType(foldedRange, subject, 1, 1, false, "i")
+			require.NoError(t, err)
+			require.False(t, matched)
+			at, err := rs.regularInstrWithMatchType(foldedRange, subject, 1, 1, 0, false, "i")
+			require.NoError(t, err)
+			require.Zero(t, at)
+			replaced, err := rs.regularReplaceWithMatchType(foldedRange, subject, "X", 1, 0, false, "i")
+			require.NoError(t, err)
+			require.Equal(t, subject, replaced)
+		}
+		key := regexpCacheKey{pattern: foldedRange, matchType: "i"}
+		matcher := rs.icu[key]
+		require.NotNil(t, matcher)
+		expression := matcher.expression
+		cacheEntries := len(rs.icu)
+		for range 3 {
+			matched, err := rs.regularMatchWithPureMatchType(foldedRange, "#ſ1", false, "i")
+			require.NoError(t, err)
+			require.True(t, matched)
+		}
+		require.Same(t, matcher, rs.icu[key])
+		require.Equal(t, expression, rs.icu[key].expression)
+		require.Len(t, rs.icu, cacheEntries)
+		require.Contains(t, rs.mp, regexpCacheKey{pattern: foldedRange, matchType: "i", largeSubjectRE2: true})
+	})
+
+	t.Run("malformed", func(t *testing.T) {
+		for _, subject := range []string{"#i1", prefix + "#i1"} {
+			_, err := rs.regularMatchWithPureMatchType(`#[a-z][[:digit:]`, subject, false, "i")
+			require.Error(t, err)
+		}
+	})
+
+	t.Run("bounded_repeated_ranges", func(t *testing.T) {
+		pattern := `(?i)` + strings.Repeat(`[a-z]`, 32) + `[[:digit:]]$`
+		got, err := translateRegexp2Pattern(pattern, false)
+		require.NoError(t, err)
+		require.LessOrEqual(t, len(got), regexp2MaxTranslatedPatternBytes)
+	})
+
+	t.Run("translation", func(t *testing.T) {
+		got, err := translateRegexp2Pattern(`(?i)#[a-z][[:digit:]]$`, false)
+		require.NoError(t, err)
+		require.Equal(t, `(?i)#(?-i:[\x{41}-\x{5A}\x{61}-\x{7A}\x{17F}\x{212A}])[\p{Nd}]$`, got)
+		got, err = translateRegexp2Pattern(`(?i)(?=#[a-z][[:digit:]]$)#[a-z][[:digit:]]$`, false)
+		require.NoError(t, err)
+		require.Equal(t, `(?i)(?=#[a-z][\p{Nd}]$)#[a-z][\p{Nd}]$`, got)
+		got, err = translateRegexp2Pattern(`(?i)#[a-z]$`, false)
+		require.NoError(t, err)
+		require.Equal(t, `(?i)#[a-z]$`, got)
+	})
+	require.Equal(t, beforeActiveBytes, regexp2ActiveSubjectBytes.Load())
+}

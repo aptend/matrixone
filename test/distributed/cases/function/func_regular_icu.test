@@ -376,6 +376,41 @@ SELECT REGEXP_SUBSTR(@regexp_posix_long_s, '[[:alnum:]][[:digit:]]$', 1, 1, 'i')
        REGEXP_INSTR(@regexp_posix_large_long_s, '[[:alnum:]][[:digit:]]$', 1, 1, 0, 'i') = 1048577 AS large_named_instr,
        REGEXP_REPLACE(@regexp_posix_long_s, '[[:alnum:]][[:digit:]]$', 'X', 1, 0, 'i') = 'X' AS ordinary_named_replace,
        REGEXP_REPLACE(@regexp_posix_large_long_s, '[[:alnum:]][[:digit:]]$', 'X', 1, 0, 'i') = CONCAT(REPEAT('x', 1048576), 'X') AS large_named_replace;
+# Unicode POSIX routing retains RE2 SimpleFold range membership.
+SET @regexp_range_dotted_i = CONCAT('#', CONVERT(UNHEX('C4B0') USING utf8mb4), '1');
+SET @regexp_range_large_dotted_i = CONCAT(REPEAT('x', 1048576), @regexp_range_dotted_i);
+SELECT REGEXP_LIKE(@regexp_range_dotted_i, '#[a-z][[:digit:]]$', 'i') AS ordinary_dotted_range,
+       REGEXP_LIKE(@regexp_range_large_dotted_i, '#[a-z][[:digit:]]$', 'i') AS large_dotted_range,
+       REGEXP_LIKE('#I1', '#[a-z][[:digit:]]$', 'i') AS ordinary_ascii_range,
+       REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), '#I1'), '#[a-z][[:digit:]]$', 'i') AS large_ascii_range,
+       REGEXP_LIKE(CONCAT('#', @regexp_posix_long_s), '#[a-z][[:digit:]]$', 'i') AS ordinary_long_s_range,
+       REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), '#', @regexp_posix_long_s), '#[a-z][[:digit:]]$', 'i') AS large_long_s_range,
+       REGEXP_LIKE('#K1', '#[a-z][[:digit:]]$', 'i') AS ordinary_kelvin_range,
+       REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), '#K1'), '#[a-z][[:digit:]]$', 'i') AS large_kelvin_range;
+SELECT REGEXP_LIKE(@regexp_range_dotted_i, '#[^a-z][[:digit:]]$', 'i') AS ordinary_dotted_complement,
+       REGEXP_LIKE(@regexp_range_large_dotted_i, '#[^a-z][[:digit:]]$', 'i') AS large_dotted_complement,
+       REGEXP_LIKE('#I1', '#[^a-z][[:digit:]]$', 'i') AS ordinary_ascii_complement,
+       REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), '#I1'), '#[^a-z][[:digit:]]$', 'i') AS large_ascii_complement,
+       REGEXP_LIKE(CONCAT('#', @regexp_posix_long_s), '#[^a-z][[:digit:]]$', 'i') AS ordinary_long_s_complement,
+       REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), '#', @regexp_posix_long_s), '#[^a-z][[:digit:]]$', 'i') AS large_long_s_complement,
+       REGEXP_LIKE('#K1', '#[^a-z][[:digit:]]$', 'i') AS ordinary_kelvin_complement,
+       REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), '#K1'), '#[^a-z][[:digit:]]$', 'i') AS large_kelvin_complement;
+SELECT REGEXP_LIKE(CONCAT('#', @regexp_posix_long_s), '#[a-z][[:digit:]]$', 'c') AS ordinary_sensitive_range,
+       REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), '#', @regexp_posix_long_s), '#[a-z][[:digit:]]$', 'c') AS large_sensitive_range,
+       REGEXP_LIKE(X'234931', _binary '#[a-z][[:digit:]]$', 'i') AS ordinary_binary_ascii_range,
+       REGEXP_LIKE(X'23C5BF31', _binary '#[a-z][[:digit:]]$', 'i') AS ordinary_binary_long_s_range,
+       REGEXP_LIKE(@regexp_range_dotted_i, '(?=#[a-z][[:digit:]]$)#[a-z][[:digit:]]$', 'i') AS genuine_range_engine,
+       REGEXP_LIKE(CONCAT('#', @regexp_posix_long_s), '#[a-z]1$', 'i') AS ordinary_no_posix_range,
+       REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), '#', @regexp_posix_long_s), '#[a-z]1$', 'i') AS large_no_posix_range,
+       REGEXP_LIKE(@regexp_range_dotted_i, '(?i)#[a-z][[:digit:]]$', '') AS inline_dotted_range,
+       REGEXP_LIKE(CONCAT('#', @regexp_posix_long_s), '(?i)#[a-z][[:digit:]]$', '') AS inline_long_s_range,
+       REGEXP_LIKE(CONCAT('#', @regexp_posix_long_s), '(?i:(?-i:#[a-z]))[[:digit:]]$', 'i') AS scoped_sensitive_range;
+SELECT REGEXP_SUBSTR(CONCAT('#', @regexp_posix_long_s), '#[a-z][[:digit:]]$', 1, 1, 'i') = CONCAT('#', @regexp_posix_long_s) AS ordinary_range_substr,
+       REGEXP_INSTR(CONCAT(REPEAT('x', 1048576), '#', @regexp_posix_long_s), '#[a-z][[:digit:]]$', 1, 1, 0, 'i') = 1048577 AS large_range_instr,
+       REGEXP_REPLACE(CONCAT('#', @regexp_posix_long_s), '#[a-z][[:digit:]]$', 'X', 1, 0, 'i') = 'X' AS ordinary_range_replace,
+       REGEXP_REPLACE(CONCAT(REPEAT('x', 1048576), '#', @regexp_posix_long_s), '#[a-z][[:digit:]]$', 'X', 1, 0, 'i') = CONCAT(REPEAT('x', 1048576), 'X') AS large_range_replace,
+       REGEXP_INSTR(@regexp_range_dotted_i, '#[a-z][[:digit:]]$', 1, 1, 0, 'i') = 0 AS ordinary_dotted_instr,
+       REGEXP_REPLACE(@regexp_range_dotted_i, '#[a-z][[:digit:]]$', 'X', 1, 0, 'i') = @regexp_range_dotted_i AS ordinary_dotted_replace;
 PREPARE regexp_posix_large_rebind FROM 'SELECT REGEXP_LIKE(?, ?) AS large_prepared';
 SET @regexp_posix_large_pattern = '[[:alpha:]]$';
 EXECUTE regexp_posix_large_rebind USING @large_posix_alpha, @regexp_posix_large_pattern;

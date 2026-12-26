@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 	"unsafe"
 
@@ -1913,11 +1915,16 @@ func (ctr *container) processValueFuncRange(
 	case "nth_value":
 		// nth_value(expr, n): n is the second argument, must be >= 1
 		var nthVec *vector.Vector
+		var nthOffsetExpr *plan.Expr
+		if fn := w.WindowFunc.GetF(); fn != nil && len(fn.Args) > 1 {
+			nthOffsetExpr = fn.Args[1]
+		}
 		constNth, constOK := int64(1), true
 		if len(ctr.aggVecs[idx].Vec) >= 2 {
 			nthVec = ctr.aggVecs[idx].Vec[1]
 			if nthVec.IsConst() {
-				constNth, constOK, err = getNthValueOffsetFromVec(proc.Ctx, nthVec, 0)
+				constNth, constOK, err = getNthValueOffsetFromVecForSource(
+					proc.Ctx, nthVec, 0, proc.GetPrepareParamsStringSource(), nthOffsetExpr)
 				if err != nil {
 					return nil, err
 				}
@@ -1929,7 +1936,8 @@ func (ctr *container) processValueFuncRange(
 			}
 			nthVal, ok := constNth, constOK
 			if nthVec != nil && !nthVec.IsConst() {
-				nthVal, ok, err = getNthValueOffsetFromVec(proc.Ctx, nthVec, j)
+				nthVal, ok, err = getNthValueOffsetFromVecForSource(
+					proc.Ctx, nthVec, j, proc.GetPrepareParamsStringSource(), nthOffsetExpr)
 				if err != nil {
 					return nil, err
 				}
@@ -2169,12 +2177,53 @@ func (ctr *container) processValueFuncRange(
 }
 
 func getNthValueOffsetFromVec(ctx context.Context, vec *vector.Vector, row int) (int64, bool, error) {
-	if types.T(vec.GetType().Oid).IsMySQLString() {
-		// A typed prepared offset arrives as an integer; a string is not one.
-		return 0, false, moerr.NewWrongArguments(ctx, "nth_value")
+	return getNthValueOffsetFromVecForSource(ctx, vec, row, types.StringSourceExpression, nil)
+}
+
+// nthValueOffsetIsParam reports whether the offset itself is a prepared marker,
+// including binder-inserted implicit casts. Statement-wide COM_STMT provenance
+// is not enough: an unrelated marker must not change a user variable's domain.
+func nthValueOffsetIsParam(expr *plan.Expr) bool {
+	for expr != nil {
+		if expr.GetP() != nil {
+			return true
+		}
+		fn := expr.GetF()
+		if fn == nil || fn.GetFunc().GetObjName() != "cast" || fn.GetSyntaxExplicitCast() || len(fn.Args) == 0 {
+			return false
+		}
+		expr = fn.Args[0]
+	}
+	return false
+}
+
+func getNthValueOffsetFromVecForSource(
+	ctx context.Context,
+	vec *vector.Vector,
+	row int,
+	source types.StringSource,
+	offsetExpr *plan.Expr,
+) (int64, bool, error) {
+	if vec.Length() == 0 || vec.IsNull(uint64(row)) {
+		// Dynamic NULL is a NULL result for this execution, not a type error.
+		return 0, false, nil
 	}
 	value, ok := getInt64FromVec(vec, row)
-	return value, ok, nil
+	if !ok && source == types.StringSourceCOMStmt && nthValueOffsetIsParam(offsetExpr) &&
+		types.T(vec.GetType().Oid).IsMySQLString() {
+		// Only the native marker occurrence owns the integer-text exception. SQL
+		// EXECUTE strings, user variables, and ordinary expressions stay rejected.
+		parsed, err := strconv.ParseInt(strings.TrimSpace(vec.GetStringAt(row)), 10, 64)
+		if err == nil {
+			value, ok = parsed, true
+		}
+	}
+	if !ok || value < 1 {
+		// Strings, fractions, zero, negative values, and out-of-range integers
+		// are not valid NTH_VALUE offsets.
+		return 0, false, moerr.NewWrongArguments(ctx, "nth_value")
+	}
+	return value, true, nil
 }
 
 // getInt64FromVec extracts an int64 value from a vector at the given row.

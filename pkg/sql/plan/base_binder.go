@@ -830,6 +830,10 @@ func (b *baseBinder) resolveUserVariableType(expr *tree.VarExpr) (Type, bool) {
 			return frozen.typ, true
 		}
 	}
+	return b.resolveCurrentUserVariableType(expr)
+}
+
+func (b *baseBinder) resolveCurrentUserVariableType(expr *tree.VarExpr) (Type, bool) {
 	if b.builder == nil || b.builder.compCtx == nil {
 		return Type{}, false
 	}
@@ -5299,6 +5303,29 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 			args[idx] = expr
 		}
 	}
+	if name == "nth_value" && len(astArgs) == 2 && len(args) == 2 {
+		variable, direct := unwrapParenExpr(astArgs[1]).(*tree.VarExpr)
+		if direct && !variable.System && args[1].GetV() != nil {
+			// Other prepared expressions retain PREPARE-time user-variable types so
+			// their plans can be cached. NTH_VALUE instead validates the offset's
+			// current type on every execution: an unrelated native marker must not
+			// turn TEXT into an accepted integer or an integer into a cast of TEXT.
+			typ := types.T_text.ToType()
+			if current, ok := b.resolveCurrentUserVariableType(variable); ok {
+				typ = makeTypeByPlan2Type(current)
+				if typ.Oid == types.T_any {
+					typ = types.T_text.ToType()
+				}
+			}
+			args[1].Typ = makePlan2Type(&typ)
+			if !typ.Oid.IsMySQLString() {
+				args[1].GetV().BoundStringDomain = 0
+			}
+			if state := preparedBindingState(b.GetContext()); state != nil {
+				state.valueDependent = true
+			}
+		}
+	}
 	requiredZeroScalarRoots = zeroScalarSubqueryRoots(b.builder, args)
 	if name == "coalesce" && b.builder != nil && b.builder.isPrepareStatement &&
 		preparedSourceBindings(b.GetContext()) == nil {
@@ -7905,17 +7932,24 @@ between_fallback:
 }
 
 // validateNthValueArgs enforces MySQL's bind-time contract for NTH_VALUE:
-// the offset must be a constant positive integer or a positional parameter.
-// Folding first keeps valid constant expressions, such as 1 + 1, compatible
-// with MySQL.
+// the offset must be a constant positive integer, positional parameter, or
+// direct user variable. Folding first keeps valid constant expressions, such
+// as 1 + 1, compatible with MySQL. Dynamic values are checked at execution.
 func validateNthValueArgs(ctx context.Context, proc *process.Process, args []*plan.Expr) error {
 	if len(args) != 2 {
 		return moerr.NewWrongArguments(ctx, "nth_value")
 	}
 
-	if isDirectDynamicParam(args[1]) {
-		// Keep the marker intact so execution can validate both its source type
-		// and its value after binding.
+	if variable := args[1].GetV(); isDirectDynamicParam(args[1]) ||
+		(variable != nil && !variable.System) {
+		// Keep the dynamic source intact so execution can validate its type and
+		// value after binding. A dynamic NULL is handled as a NULL result.
+		return nil
+	}
+	if lit := args[1].GetLit(); lit != nil && lit.Isnull && lit.GetSrc().GetP() != nil {
+		// Execute-time materialization retains marker provenance for a dynamic
+		// NULL. A literal NULL in the original SQL has no such source and is
+		// still rejected below.
 		return nil
 	}
 	if proc == nil {

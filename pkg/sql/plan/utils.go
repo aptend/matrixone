@@ -21,6 +21,7 @@ import (
 	"encoding/csv"
 	"fmt"
 	"math"
+	"math/big"
 	"path"
 	"reflect"
 	"slices"
@@ -4460,10 +4461,9 @@ func fillValuesOfParamsInEscapeSubtree(e *Expr, params []*Expr) *Expr {
 	}
 }
 
-// ValidatePreparedWindowParams validates LAG/LEAD/NTH_VALUE markers before the
-// generic expression cast path can discard their protocol source type. This
-// is also called by the cached prepared-execution path, which does not replace
-// ParamRefs in the plan for each execution.
+// ValidatePreparedWindowParams validates original window argument domains before
+// the generic expression cast path can round away a fraction or a sign. This is
+// also called by cached prepared execution, which retains ParamRefs in the plan.
 func ValidatePreparedWindowParams(ctx context.Context, preparePlan *Plan, paramVals []any) error {
 	if preparePlan == nil || len(paramVals) == 0 {
 		return nil
@@ -4485,6 +4485,13 @@ func ValidatePreparedWindowParams(ctx context.Context, preparePlan *Plan, paramV
 			if window == nil {
 				continue
 			}
+			if window.Frame != nil {
+				for _, bound := range []*plan.FrameBound{window.Frame.Start, window.Frame.End} {
+					if err := validatePreparedWindowFrameBound(ctx, window, bound, paramVals); err != nil {
+						return err
+					}
+				}
+			}
 			function := window.GetWindowFunc().GetF()
 			if function == nil || len(function.Args) < 2 {
 				continue
@@ -4497,9 +4504,19 @@ func ValidatePreparedWindowParams(ctx context.Context, preparePlan *Plan, paramV
 				if position < 0 || int(position) >= len(paramVals) {
 					return moerr.NewInternalErrorf(ctx, "get prepare params error, index %d not exists", position)
 				}
-				valid := isNonNegativePreparedInteger(paramVals[position])
+				value := paramVals[position]
+				valid := isNonNegativePreparedInteger(value)
 				if name == "nth_value" {
-					valid = isPositivePreparedInteger(paramVals[position])
+					if preparedWindowParamIsNull(value) {
+						// A dynamic NULL produces a NULL result for this execution. The
+						// same prepared statement can be retried with a positive integer.
+						continue
+					}
+					if _, nativeText, nativeValid := preparedNativeNthValueOffset(value); nativeText {
+						valid = nativeValid
+					} else {
+						valid = isPositivePreparedInteger(value)
+					}
 				}
 				if !valid {
 					return moerr.NewWrongArguments(ctx, name)
@@ -4508,6 +4525,135 @@ func ValidatePreparedWindowParams(ctx context.Context, preparePlan *Plan, paramV
 		}
 	}
 	return nil
+}
+
+func validatePreparedWindowFrameBound(
+	ctx context.Context,
+	window *plan.WindowSpec,
+	bound *plan.FrameBound,
+	paramVals []any,
+) error {
+	if bound == nil || bound.UnBounded || bound.Val == nil {
+		return nil
+	}
+	position, ok := preparedWindowArgumentParamPosition(bound.Val)
+	if !ok {
+		return nil
+	}
+	if position < 0 || int(position) >= len(paramVals) {
+		return moerr.NewInternalErrorf(ctx, "get prepare params error, index %d not exists", position)
+	}
+	value := paramVals[position]
+	if preparedWindowParamIsNull(value) {
+		return moerr.NewInvalidInput(ctx, "window frame bound cannot be NULL")
+	}
+
+	number, numeric := preparedWindowParamNumber(value)
+	switch window.Frame.Type {
+	case plan.FrameClause_ROWS:
+		if numeric && number.Sign() >= 0 && number.IsInt() && number.Num().IsUint64() {
+			return nil
+		}
+		if !numeric && isNonNegativePreparedInteger(value) {
+			return nil
+		}
+		return moerr.NewInvalidInput(ctx, "window frame bound must be a non-negative integer")
+	case plan.FrameClause_RANGE:
+		// Positive fractional RANGE offsets remain legal. For an integral ORDER
+		// BY key, inspect the original value only to prevent a negative fraction
+		// from being rounded to zero by the existing integer coercion.
+		if numeric && number.Sign() < 0 {
+			return moerr.NewInvalidInput(ctx, "window RANGE frame bound must be a finite non-negative numeric value")
+		}
+	}
+	return nil
+}
+
+func preparedWindowParamIsNull(value any) bool {
+	if param, ok := AsParamValue(value); ok {
+		return param.Value == nil
+	}
+	return value == nil
+}
+
+// preparedWindowParamNumber returns the exact original numeric value when the
+// parameter has a numeric spelling. Non-numeric values remain on their existing
+// cast/error path; this helper only owns domain checks that a cast could hide.
+func preparedWindowParamNumber(value any) (*big.Rat, bool) {
+	if param, ok := AsParamValue(value); ok {
+		value = param.Value
+	}
+	switch value := value.(type) {
+	case int:
+		return new(big.Rat).SetInt64(int64(value)), true
+	case int8:
+		return new(big.Rat).SetInt64(int64(value)), true
+	case int16:
+		return new(big.Rat).SetInt64(int64(value)), true
+	case int32:
+		return new(big.Rat).SetInt64(int64(value)), true
+	case int64:
+		return new(big.Rat).SetInt64(value), true
+	case uint:
+		return new(big.Rat).SetInt(new(big.Int).SetUint64(uint64(value))), true
+	case uint8:
+		return new(big.Rat).SetInt64(int64(value)), true
+	case uint16:
+		return new(big.Rat).SetInt64(int64(value)), true
+	case uint32:
+		return new(big.Rat).SetInt64(int64(value)), true
+	case uint64:
+		return new(big.Rat).SetInt(new(big.Int).SetUint64(value)), true
+	case types.MoYear:
+		return new(big.Rat).SetInt64(int64(value)), true
+	case float32:
+		number := new(big.Rat).SetFloat64(float64(value))
+		return number, number != nil
+	case float64:
+		number := new(big.Rat).SetFloat64(value)
+		return number, number != nil
+	case string:
+		_, _, canonical, ok := PreparedDecimalRuntimeDomains(value)
+		if !ok {
+			return nil, false
+		}
+		number, ok := new(big.Rat).SetString(canonical)
+		return number, ok
+	case []byte:
+		_, _, canonical, ok := PreparedDecimalRuntimeDomains(string(value))
+		if !ok {
+			return nil, false
+		}
+		number, ok := new(big.Rat).SetString(canonical)
+		return number, ok
+	default:
+		return nil, false
+	}
+}
+
+// preparedNativeNthValueOffset accepts the binary protocol's integer-text form
+// without admitting SQL EXECUTE string variables. Its second result identifies
+// native text so malformed, zero, negative, and fractional strings all retain
+// the NTH_VALUE wrong-arguments diagnostic.
+func preparedNativeNthValueOffset(value any) (offset int64, nativeText, valid bool) {
+	param, ok := AsParamValue(value)
+	if !ok || !param.IsBinaryProtocol || param.Value == nil {
+		return 0, false, false
+	}
+	var text string
+	switch value := param.Value.(type) {
+	case string:
+		text = value
+	case []byte:
+		text = string(value)
+	default:
+		return 0, false, false
+	}
+	integer, ok := new(big.Int).SetString(strings.TrimSpace(text), 10)
+	if !ok || integer.Sign() <= 0 || !integer.IsInt64() {
+		return 0, true, false
+	}
+	return integer.Int64(), true, true
 }
 
 // PreparedLagLeadParamPositions returns the zero-based parameter positions

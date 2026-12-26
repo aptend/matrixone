@@ -887,6 +887,27 @@ func appendRegexp2TranslatedPart(out *strings.Builder, value string) error {
 	return nil
 }
 
+// regexp2FoldedLiteralForRegexp2 emits one rune's RE2 SimpleFold orbit as an
+// explicit set with case folding disabled. This avoids regexp2's ToLower
+// closure, which admits runes such as U+0130 outside RE2's folded membership.
+func regexp2FoldedLiteralForRegexp2(r rune) (string, bool) {
+	if unicode.SimpleFold(r) == r {
+		return "", false
+	}
+	values := []rune{r}
+	for folded := unicode.SimpleFold(r); folded != r; folded = unicode.SimpleFold(folded) {
+		values = append(values, folded)
+	}
+	sort.Slice(values, func(i, j int) bool { return values[i] < values[j] })
+	var out strings.Builder
+	out.WriteString(`(?-i:[`)
+	for _, value := range values {
+		fmt.Fprintf(&out, `\x{%X}`, value)
+	}
+	out.WriteString(`])`)
+	return out.String(), true
+}
+
 func regexp2QuoteLiteral(value string, binary bool) string {
 	var out strings.Builder
 	out.Grow(len(value) + 8)
@@ -965,8 +986,8 @@ func translateRegexp2PatternWithGraphemeAndRE2(
 	caseInsensitive := ambientCaseInsensitive
 	caseInsensitiveStack := make([]bool, 0, 8)
 	// Patterns routed only for Unicode POSIX translation must also retain
-	// RE2's SimpleFold membership for literal members and ranges on the
-	// ordinary path.
+	// RE2's SimpleFold membership for class members, ranges, and unbracketed
+	// literals on the ordinary path.
 	unicodePOSIXOnly := !binary && !largeSubjectRE2 &&
 		requiresRegexp2PatternForDomain(pattern, false) &&
 		!requiresRegexp2PatternExceptUnicodePOSIX(pattern, false)
@@ -1116,6 +1137,27 @@ func translateRegexp2PatternWithGraphemeAndRE2(
 					continue
 				}
 			}
+			if unicodePOSIXOnly && caseInsensitive {
+				var r rune
+				var n int
+				var ok bool
+				switch pattern[i+1] {
+				case 'x':
+					r, n, ok = decodeRegexpClassHexEscape(pattern[i:])
+				case 'u', 'U':
+					r, n, ok = decodeRegexpClassUnicodeEscape(pattern[i:])
+				}
+				if ok && n == length {
+					if literal, folded := regexp2FoldedLiteralForRegexp2(r); folded {
+						if err := appendRegexp2TranslatedPart(&out, literal); err != nil {
+							return "", err
+						}
+						i += length
+						lastAtomStart = start
+						continue
+					}
+				}
+			}
 			if !binary && pattern[i+1] == 'U' && length == 10 {
 				out.WriteString("\\x{")
 				out.WriteString(pattern[i+2 : i+10])
@@ -1202,9 +1244,19 @@ func translateRegexp2PatternWithGraphemeAndRE2(
 				lastAtomStart = start
 			}
 		default:
-			_, size := utf8.DecodeRuneInString(pattern[i:])
+			r, size := utf8.DecodeRuneInString(pattern[i:])
 			if size < 1 {
 				size = 1
+			}
+			if unicodePOSIXOnly && caseInsensitive {
+				if literal, folded := regexp2FoldedLiteralForRegexp2(r); folded {
+					if err := appendRegexp2TranslatedPart(&out, literal); err != nil {
+						return "", err
+					}
+					lastAtomStart = start
+					i += size
+					continue
+				}
 			}
 			out.WriteString(pattern[i : i+size])
 			lastAtomStart = start

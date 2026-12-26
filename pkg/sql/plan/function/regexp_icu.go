@@ -962,6 +962,34 @@ func translateRegexp2PatternForRE2(pattern string, ambientCaseInsensitive bool) 
 	return translateRegexp2PatternWithGraphemeAndRE2(pattern, false, "", true, ambientCaseInsensitive)
 }
 
+// regexp2NamedCaptureOpenerEnd returns the end of a complete named-capture
+// opener. The name is syntax, not literal pattern text, so case folding must
+// begin only after the opener. Incomplete openers are left to the engine's
+// existing error path; complete invalid names are copied and rejected there.
+func regexp2NamedCaptureOpenerEnd(pattern string, start int) (int, bool) {
+	if start < 0 || start >= len(pattern) || pattern[start] != '(' {
+		return start, false
+	}
+	remaining := pattern[start:]
+	prefix := 0
+	delimiter := byte(0)
+	switch {
+	case strings.HasPrefix(remaining, "(?P<"):
+		prefix, delimiter = 4, '>'
+	case strings.HasPrefix(remaining, "(?<") &&
+		!strings.HasPrefix(remaining, "(?<=") && !strings.HasPrefix(remaining, "(?<!"):
+		prefix, delimiter = 3, '>'
+	case strings.HasPrefix(remaining, "(?'"):
+		prefix, delimiter = 3, '\''
+	default:
+		return start, false
+	}
+	if end := strings.IndexByte(remaining[prefix:], delimiter); end >= 0 {
+		return start + prefix + end + 1, true
+	}
+	return start, false
+}
+
 func translateRegexp2PatternWithGraphemeAndRE2(
 	pattern string,
 	binary bool,
@@ -1231,6 +1259,17 @@ func translateRegexp2PatternWithGraphemeAndRE2(
 		start := out.Len()
 		switch pattern[i] {
 		case '(':
+			if unicodePOSIXOnly && caseInsensitive {
+				if end, ok := regexp2NamedCaptureOpenerEnd(pattern, i); ok {
+					if err := appendRegexp2TranslatedPart(&out, pattern[i:end]); err != nil {
+						return "", err
+					}
+					groupStarts = append(groupStarts, start)
+					lastAtomStart = start
+					i = end
+					continue
+				}
+			}
 			groupIntroducer = true
 			groupStarts = append(groupStarts, start)
 			out.WriteByte(pattern[i])

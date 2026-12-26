@@ -476,6 +476,23 @@ SELECT REGEXP_SUBSTR('#1I', '#[[:digit:]]i$', 1, 1, 'i') = '#1I' AS ordinary_lit
        REGEXP_REPLACE(CONCAT(REPEAT('x', 1048576), '#1I'), '#[[:digit:]]i$', 'X', 1, 0, 'i') = CONCAT(REPEAT('x', 1048576), 'X') AS large_literal_replace,
        REGEXP_INSTR(@regexp_literal_dotted_i, '#[[:digit:]]i$', 1, 1, 0, 'i') = 0 AS ordinary_dotted_literal_instr,
        REGEXP_REPLACE(@regexp_literal_dotted_i, '#[[:digit:]]i$', 'X', 1, 0, 'i') = @regexp_literal_dotted_i AS ordinary_dotted_literal_replace;
+# Unicode POSIX folding preserves named capture headers and folds only their bodies.
+SELECT REGEXP_LIKE('#1I', '#[[:digit:]](?P<v>i)$', 'i') AS ordinary_named_ascii,
+       REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), '#1I'), '#[[:digit:]](?P<v>i)$', 'i') AS large_named_ascii,
+       REGEXP_LIKE('#١I', '#[[:digit:]](?P<v>i)$', 'i') AS ordinary_named_unicode_digit,
+       REGEXP_LIKE(CONCAT(REPEAT('x', 1048576), '#١I'), '#[[:digit:]](?P<v>i)$', 'i') AS large_named_unicode_digit,
+       REGEXP_LIKE(@regexp_literal_dotted_i, '#[[:digit:]](?P<v>i)$', 'i') AS ordinary_named_dotted,
+       REGEXP_LIKE(@regexp_literal_large_dotted_i, '#[[:digit:]](?P<v>i)$', 'i') AS large_named_dotted,
+       REGEXP_LIKE('#1I', '#[[:digit:]](i)$', 'i') AS ordinary_unnamed_capture,
+       REGEXP_LIKE('#1X', '#[[:digit:]](?P<v>i)$', 'i') AS ordinary_named_nonmatch;
+SELECT REGEXP_SUBSTR('#1I', '#[[:digit:]](?P<v>i)$', 1, 1, 'i') = '#1I' AS ordinary_named_substr,
+       REGEXP_INSTR(CONCAT(REPEAT('x', 1048576), '#1I'), '#[[:digit:]](?P<v>i)$', 1, 1, 0, 'i') = 1048577 AS large_named_instr,
+       REGEXP_REPLACE('#1I', '#[[:digit:]](?P<v>i)$', '<${v}>', 1, 0, 'i') = '<I>' AS ordinary_named_replace,
+       REGEXP_REPLACE(CONCAT(REPEAT('x', 1048576), '#1I'), '#[[:digit:]](?P<v>i)$', '<${v}>', 1, 0, 'i') = CONCAT(REPEAT('x', 1048576), '<I>') AS large_named_replace,
+       REGEXP_LIKE('#1i', '#[[:digit:]](?P<v>i)$', 'c') AS ordinary_named_sensitive,
+       REGEXP_LIKE('#1I', '#[[:digit:]](?P<v>i)$', 'c') AS ordinary_named_sensitive_reject,
+       REGEXP_LIKE('#1I', '#[[:digit:]](?P<v>\\x69)$', 'i') AS ordinary_named_escaped,
+       REGEXP_LIKE(@regexp_literal_dotted_i, '#[[:digit:]](?P<v>\\x69)$', 'i') AS ordinary_named_escaped_dotted;
 PREPARE regexp_posix_large_rebind FROM 'SELECT REGEXP_LIKE(?, ?) AS large_prepared';
 SET @regexp_posix_large_pattern = '[[:alpha:]]$';
 EXECUTE regexp_posix_large_rebind USING @large_posix_alpha, @regexp_posix_large_pattern;

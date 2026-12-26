@@ -421,6 +421,13 @@ func regexpEscapeTokenLen(pattern string, start int) int {
 				return close + 4
 			}
 		}
+		if pattern[start+1] != 'x' && start+2 < len(pattern) && pattern[start+2] != '{' {
+			_, size := utf8.DecodeRuneInString(pattern[start+2:])
+			if size < 1 {
+				size = 1
+			}
+			return 2 + size
+		}
 		if pattern[start+1] == 'x' && start+4 <= len(pattern) &&
 			isHexDigit(pattern[start+2]) && isHexDigit(pattern[start+3]) {
 			return 4
@@ -486,8 +493,49 @@ func isHexDigit(ch byte) bool {
 // assigns unnamed slots before named slots, while ICU numbers every capturing
 // parenthesis from left to right. Keeping this mapping explicit is necessary
 // for mixed named/unnamed groups and for numeric backreferences.
-func regexpCaptureNamesInOrder(pattern string) []string {
-	var names []string
+type regexpCaptureHeader struct {
+	name               string
+	nameStart, nameEnd int
+}
+
+// regexpNamedBackreferenceNameAndEnd recognizes an actual named backreference
+// token. The caller handles quoted text, classes, comments and escaped slashes
+// before invoking it, so literal "\\k<name>" text is never mistaken for syntax.
+func regexpNamedBackreferenceNameAndEnd(pattern string, start int) (name string, end int, ok bool) {
+	if start < 0 || start+2 >= len(pattern) || pattern[start] != '\\' {
+		return "", 0, false
+	}
+	nameStart := start + 2
+	open := pattern[start+1]
+	switch open {
+	case 'k', 'g':
+		nameStart = start + 3
+		open = pattern[start+2]
+	case '<', '\'':
+	default:
+		return "", 0, false
+	}
+	close := byte('>')
+	if open == '{' {
+		close = '}'
+	} else if open == '\'' {
+		close = '\''
+	} else if open != '<' {
+		return "", 0, false
+	}
+	if nameStart > len(pattern) {
+		return "", 0, false
+	}
+	closeRelative := strings.IndexByte(pattern[nameStart:], close)
+	if closeRelative < 0 {
+		return "", 0, false
+	}
+	return pattern[nameStart : nameStart+closeRelative], nameStart + closeRelative + 1, true
+}
+
+func regexpCaptureHeadersInOrder(pattern string) ([]regexpCaptureHeader, map[string]bool) {
+	var captures []regexpCaptureHeader
+	namedBackrefs := make(map[string]bool)
 	quoted := false
 	freeSpacing := false
 	freeSpacingStack := make([]bool, 0, 8)
@@ -518,6 +566,11 @@ func regexpCaptureNamesInOrder(pattern string) []string {
 			}
 		}
 		if pattern[i] == '\\' {
+			if name, end, ok := regexpNamedBackreferenceNameAndEnd(pattern, i); ok {
+				namedBackrefs[name] = true
+				i = end
+				continue
+			}
 			if i+1 < len(pattern) && pattern[i+1] == 'Q' {
 				quoted = true
 			}
@@ -561,13 +614,13 @@ func regexpCaptureNamesInOrder(pattern string) []string {
 		freeSpacingStack = append(freeSpacingStack, freeSpacing)
 
 		if i+1 >= len(pattern) || pattern[i+1] != '?' {
-			names = append(names, "")
+			captures = append(captures, regexpCaptureHeader{})
 			i++
 			continue
 		}
 		if i+3 < len(pattern) && pattern[i+2] == 'P' && pattern[i+3] == '<' {
 			if close := strings.IndexByte(pattern[i+4:], '>'); close >= 0 {
-				names = append(names, pattern[i+4:i+4+close])
+				captures = append(captures, regexpCaptureHeader{name: pattern[i+4 : i+4+close], nameStart: i + 4, nameEnd: i + 4 + close})
 				i += close + 5
 				continue
 			}
@@ -578,23 +631,98 @@ func regexpCaptureNamesInOrder(pattern string) []string {
 				continue
 			}
 			if close := strings.IndexByte(pattern[i+3:], '>'); close >= 0 {
-				names = append(names, pattern[i+3:i+3+close])
+				captures = append(captures, regexpCaptureHeader{name: pattern[i+3 : i+3+close], nameStart: i + 3, nameEnd: i + 3 + close})
 				i += close + 4
 				continue
 			}
 		}
 		if i+2 < len(pattern) && pattern[i+2] == '\'' {
 			if close := strings.IndexByte(pattern[i+3:], '\''); close >= 0 {
-				names = append(names, pattern[i+3:i+3+close])
+				captures = append(captures, regexpCaptureHeader{name: pattern[i+3 : i+3+close], nameStart: i + 3, nameEnd: i + 3 + close})
 				i += close + 4
 				continue
 			}
 		}
 		i++
 	}
+	return captures, namedBackrefs
+}
+
+func regexpCaptureNamesInOrder(pattern string) []string {
+	captures, _ := regexpCaptureHeadersInOrder(pattern)
+	names := make([]string, len(captures))
+	for i, capture := range captures {
+		names[i] = capture.name
+	}
 	return names
 }
 
+// regexp2DisambiguateRepeatedCaptureNames preserves user-visible capture
+// numbering while giving later repeated names distinct regexp2 slots. RE2
+// numbers every capturing group and resolves a replacement name to its first
+// declaration; regexp2 otherwise merges repeated names into one slot.
+func regexp2DisambiguateRepeatedCaptureNames(pattern string) (string, []string, error) {
+	captures, namedBackrefs := regexpCaptureHeadersInOrder(pattern)
+	engineNames := make([]string, len(captures))
+	counts := make(map[string]int)
+	used := make(map[string]bool)
+	for i, capture := range captures {
+		engineNames[i] = capture.name
+		if capture.name != "" {
+			counts[capture.name]++
+			used[capture.name] = true
+		}
+	}
+	// Synthetic names must not satisfy otherwise-undefined references or
+	// collide with user-declared groups. All names come from the same scan.
+	for name := range namedBackrefs {
+		used[name] = true
+	}
+	seen := make(map[string]int)
+	changed := false
+	for i, capture := range captures {
+		name := capture.name
+		if name == "" || counts[name] < 2 {
+			continue
+		}
+		seen[name]++
+		if seen[name] == 1 || namedBackrefs[name] {
+			continue
+		}
+		baseName := "MoDup" + strconv.Itoa(i+1)
+		engineName := baseName
+		for suffix := 1; used[engineName]; suffix++ {
+			engineName = baseName + "X" + strconv.Itoa(suffix)
+		}
+		used[engineName] = true
+		engineNames[i] = engineName
+		changed = true
+	}
+	if !changed {
+		return pattern, engineNames, nil
+	}
+	var out strings.Builder
+	previous := 0
+	for i, capture := range captures {
+		if engineNames[i] == capture.name {
+			continue
+		}
+		if err := appendRegexp2TranslatedPart(&out, pattern[previous:capture.nameStart]); err != nil {
+			return "", nil, err
+		}
+		if err := appendRegexp2TranslatedPart(&out, engineNames[i]); err != nil {
+			return "", nil, err
+		}
+		previous = capture.nameEnd
+	}
+	if err := appendRegexp2TranslatedPart(&out, pattern[previous:]); err != nil {
+		return "", nil, err
+	}
+	return out.String(), engineNames, nil
+}
+
+// A repeated name used by an actual named backreference retains regexp2's
+// shared-slot behavior; literal text and comments do not disable the rewrite.
 func isRegexpPatternWhitespace(ch byte) bool {
 	return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\f'
 }
@@ -673,8 +801,11 @@ func regexpInlineUngreedy(pattern string, start int, current bool) (end int, ena
 	return end, enabled, scoped, "(?" + translatedFlags + ")", true
 }
 
-func regexp2CaptureMapping(pattern string, tree *regexp2syntax.RegexTree) ([]int, map[string]int, error) {
+func regexp2CaptureMapping(pattern string, engineNames []string, tree *regexp2syntax.RegexTree) ([]int, map[string]int, error) {
 	names := regexpCaptureNamesInOrder(pattern)
+	if len(names) != len(engineNames) {
+		return nil, nil, regexp2InternalErrorf("regexp capture group names are inconsistent")
+	}
 	if len(tree.Capnames) == 0 {
 		userToEngine := make([]int, len(names)+1)
 		for i := range userToEngine {
@@ -688,7 +819,7 @@ func regexp2CaptureMapping(pattern string, tree *regexp2syntax.RegexTree) ([]int
 		if slot > 0 {
 			allSlots = append(allSlots, slot)
 		}
-		for _, captureName := range names {
+		for _, captureName := range engineNames {
 			if captureName != "" && captureName == name {
 				namedSlots[slot] = true
 			}
@@ -708,12 +839,15 @@ func regexp2CaptureMapping(pattern string, tree *regexp2syntax.RegexTree) ([]int
 	for userIndex, name := range names {
 		userIndex++
 		if name != "" {
-			slot, ok := tree.Capnames[name]
+			engineName := engineNames[userIndex-1]
+			slot, ok := tree.Capnames[engineName]
 			if !ok || slot <= 0 {
 				return nil, nil, regexp2InternalErrorf("regexp capture group %q is not addressable", name)
 			}
 			userToEngine[userIndex] = slot
-			groupName[name] = userIndex
+			if _, exists := groupName[name]; !exists {
+				groupName[name] = userIndex
+			}
 			continue
 		}
 		if unnamedIndex >= len(unnamedSlots) {
@@ -2128,7 +2262,11 @@ func (rs *regexpSet) buildRegexp2MatcherWithMatchType(
 	if binary {
 		classDialect = regexpclass.DialectRegexp2Binary
 	}
-	expression, err := translateRegexp2Pattern(rule, binary)
+	engineRule, engineCaptureNames, err := regexp2DisambiguateRepeatedCaptureNames(rule)
+	if err != nil {
+		return nil, expanded, err
+	}
+	expression, err := translateRegexp2Pattern(engineRule, binary)
 	if err != nil {
 		return nil, expanded, err
 	}
@@ -2144,7 +2282,7 @@ func (rs *regexpSet) buildRegexp2MatcherWithMatchType(
 			return nil, expanded, regexp2InvalidInputf("translated regular expression pattern exceeds the maximum supported size of %d bytes", regexp2MaxTranslatedPatternBytes)
 		}
 	}
-	estimatedBytes := regexp2EstimatedMatcherBytes(len(rule), len(expression))
+	estimatedBytes := regexp2EstimatedMatcherBytes(len(engineRule), len(expression))
 	if estimatedBytes > regexp2MaxCachedBytes {
 		return nil, expanded, regexp2InvalidInputf("compiled regular expression exceeds the maximum supported cache size of %d bytes", regexp2MaxCachedBytes)
 	}
@@ -2163,7 +2301,7 @@ func (rs *regexpSet) buildRegexp2MatcherWithMatchType(
 	// multiline start policy.
 	lineMask := lineMode != regexp2.UnixLines &&
 		regexpclass.Classify(rule, classDialect).SuppressCRLFInterior()
-	userGroupToEngine, groupName, err := regexp2CaptureMapping(pat, tree)
+	userGroupToEngine, groupName, err := regexp2CaptureMapping(pat, engineCaptureNames, tree)
 	if err != nil {
 		return nil, expanded, err
 	}
@@ -2175,7 +2313,7 @@ func (rs *regexpSet) buildRegexp2MatcherWithMatchType(
 	matcher := &regexp2Matcher{
 		re:                nil,
 		expression:        expression,
-		rule:              rule,
+		rule:              engineRule,
 		binary:            binary,
 		hasGrapheme:       !binary && regexp2PatternHasGrapheme(pat),
 		lineMode:          lineMode,

@@ -94,27 +94,35 @@ func (s *ReadStartup) Done() {
 	}
 }
 
-func (s *ReadStartup) acquire(ctx context.Context, closed <-chan struct{}) (chan struct{}, error) {
+func (s *ReadStartup) acquire(ctx context.Context, closed <-chan struct{}) (bool, error) {
 	if s == nil {
-		return nil, nil
+		return false, nil
 	}
 	w := s.window.Load()
 	if w == nil {
-		return nil, nil
+		return false, nil
 	}
 	select {
 	case <-w.done:
-		return nil, nil
+		return false, nil
 	default:
 	}
 	select {
 	case s.slots <- struct{}{}:
-		return s.slots, nil
+		return true, nil
 	case <-w.done:
-		return nil, nil
+		return false, nil
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return false, ctx.Err()
 	case <-closed:
-		return nil, errServerClosed
+		return false, errServerClosed
+	}
+}
+
+// Every registration wave uses the same pool. A permit can be returned
+// after the startup window has closed or a new one has opened.
+func (s *ReadStartup) release(held bool) {
+	if held {
+		<-s.slots
 	}
 }

@@ -539,15 +539,15 @@ func (g *objectStorageServer) memoryInUse() [2]int64 {
 // it does not wait.
 type requestRoom struct {
 	g       *objectStorageServer
-	class   requestClass
 	startup *ReadStartup
-	slot    chan struct{}
+	class   requestClass
 	// perPage, for a listing, has each page request take the room and free it when it
 	// returns.
 	perPage bool
 
-	mu   sync.Mutex
-	held bool
+	mu      sync.Mutex
+	held    bool
+	hasSlot bool
 	// unroomed is set for a request a closed server makes without room; it and its
 	// retries take no room.
 	unroomed bool
@@ -585,29 +585,37 @@ func (r *requestRoom) resume(ctx context.Context) error {
 	if held || unroomed {
 		return nil
 	}
-	// Do not hold a shared server slot while waiting for this query.
-	slot, err := r.startup.acquire(ctx, r.g.closedCh)
+	c, hasSlot, err := r.take(ctx, class)
 	if err != nil {
-		return err
-	}
-	c, err := r.g.wait(ctx, class)
-	if err != nil {
-		if slot != nil {
-			<-slot
-		}
 		return err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.held {
-		r.g.done(c)
-		if slot != nil {
-			<-slot
-		}
+		r.give(c, hasSlot)
 		return nil
 	}
-	r.class, r.held, r.slot = c, true, slot
+	r.class, r.held, r.hasSlot = c, true, hasSlot
 	return nil
+}
+
+// take acquires the query's allowance before waiting for server room.
+func (r *requestRoom) take(ctx context.Context, class requestClass) (requestClass, bool, error) {
+	hasSlot, err := r.startup.acquire(ctx, r.g.closedCh)
+	if err != nil {
+		return class, false, err
+	}
+	c, err := r.g.wait(ctx, class)
+	if err != nil {
+		r.startup.release(hasSlot)
+		return c, false, err
+	}
+	return c, hasSlot, nil
+}
+
+func (r *requestRoom) give(c requestClass, hasSlot bool) {
+	r.g.done(c)
+	r.startup.release(hasSlot)
 }
 
 // end frees the room r holds.
@@ -619,11 +627,8 @@ func (r *requestRoom) end() {
 	defer r.mu.Unlock()
 	if r.held {
 		r.held = false
-		r.g.done(r.class)
-		if r.slot != nil {
-			<-r.slot
-			r.slot = nil
-		}
+		r.give(r.class, r.hasSlot)
+		r.hasSlot = false
 	}
 }
 
@@ -637,10 +642,12 @@ func (g *objectStorageServer) readStartup(ctx context.Context) *ReadStartup {
 // acquire waits for room for a request under ctx, in the class and order of ctx, and
 // returns it held, for doHeld.
 func (g *objectStorageServer) acquire(ctx context.Context) (*requestRoom, error) {
-	r := &requestRoom{g: g, class: requestClassOf(ctx), startup: g.readStartup(ctx)}
-	if err := r.resume(ctx); err != nil {
+	r := &requestRoom{g: g, startup: g.readStartup(ctx)}
+	c, hasSlot, err := r.take(ctx, requestClassOf(ctx))
+	if err != nil {
 		return nil, err
 	}
+	r.class, r.held, r.hasSlot = c, true, hasSlot
 	return r, nil
 }
 

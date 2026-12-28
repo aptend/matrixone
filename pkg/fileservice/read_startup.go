@@ -19,6 +19,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/logutil"
 )
 
 // ReadStartup belongs to one execution attempt on one CN. While peers
@@ -30,6 +32,11 @@ type ReadStartup struct {
 	deadline time.Time
 	slots    chan struct{}
 	window   atomic.Pointer[readStartupWindow]
+	probe    struct {
+		published, waves             int
+		drained                      time.Duration
+		requests, contended, granted atomic.Int64
+	}
 }
 
 type readStartupWindow struct {
@@ -65,16 +72,29 @@ func (s *ReadStartup) Add() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pending++
+	s.probe.published++
 	if s.pending != 1 {
 		return
 	}
 	if s.slots == nil {
 		s.slots = make(chan struct{}, minRequestRoom)
 		s.deadline = time.Now().Add(5 * time.Second)
+		// Lab build only. One aggregate after the window; never log under
+		// the UUID map or startup lock, or include any user identifiers.
+		start := s.deadline.Add(-5 * time.Second)
+		time.AfterFunc(5100*time.Millisecond, func() {
+			s.mu.Lock()
+			published, waves, pending, drained := s.probe.published, s.probe.waves, s.pending, s.probe.drained
+			s.mu.Unlock()
+			logutil.Infof("startup-probe-v1 start_ms=%d publications=%d windows=%d pending=%d last_zero_us=%d requests=%d contended=%d granted=%d",
+				start.UnixMilli(), published, waves, pending, drained.Microseconds(),
+				s.probe.requests.Load(), s.probe.contended.Load(), s.probe.granted.Load())
+		})
 	} else if time.Until(s.deadline) <= 0 {
 		return
 	}
 	ctx, cancel := context.WithDeadline(context.Background(), s.deadline)
+	s.probe.waves++
 	s.window.Store(&readStartupWindow{done: ctx.Done(), cancel: cancel})
 }
 
@@ -88,6 +108,7 @@ func (s *ReadStartup) Done() {
 	defer s.mu.Unlock()
 	s.pending--
 	if s.pending == 0 {
+		s.probe.drained = time.Since(s.deadline.Add(-5 * time.Second))
 		if w := s.window.Swap(nil); w != nil {
 			w.cancel()
 		}
@@ -107,8 +128,17 @@ func (s *ReadStartup) acquire(ctx context.Context, closed <-chan struct{}) (chan
 		return nil, nil
 	default:
 	}
+	s.probe.requests.Add(1)
 	select {
 	case s.slots <- struct{}{}:
+		s.probe.granted.Add(1)
+		return s.slots, nil
+	default:
+		s.probe.contended.Add(1)
+	}
+	select {
+	case s.slots <- struct{}{}:
+		s.probe.granted.Add(1)
 		return s.slots, nil
 	case <-w.done:
 		return nil, nil

@@ -31,6 +31,7 @@ import (
 	commonutil "github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/window"
@@ -673,9 +674,6 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		// Before compile.runOnce, Reset the 'StatsInfo' execution related resources in context
 
 		// running.
-		if runC.remoteFragmentCounts == nil {
-			runC.remoteFragmentCounts = collectRemoteFragmentCounts(runC.scopes, runC.addr)
-		}
 		// A retry is a new physical execution generation. Reusing the previous
 		// ID could attach late RPCs from the failed generation to the new
 		// generation's shared board and terminal-account group.
@@ -1311,13 +1309,27 @@ func (c *Compile) lockReadQueryContext(ctx context.Context, ownerEligible bool) 
 // 1. the query context can control the context of all pipelines.
 // 2. if there's a data transfer between two pipelines, the lifecycle of the sender's context ends with the receiver's termination.
 func (c *Compile) InitPipelineContextToExecuteQuery() {
+	c.initPipelineContextToExecuteQuery(c.localReadStartup())
+}
+
+func (c *Compile) localReadStartup() *fileservice.ReadStartup {
+	if c.remoteFragmentCounts == nil {
+		c.remoteFragmentCounts = collectRemoteFragmentCounts(c.scopes, c.addr)
+	}
+	if len(c.remoteFragmentCounts) == 0 {
+		return nil
+	}
+	return new(fileservice.ReadStartup)
+}
+
+func (c *Compile) initPipelineContextToExecuteQuery(startup *fileservice.ReadStartup) {
 	contextBase := c.proc.Base.GetContextBase()
 	contextBase.BuildQueryCtx(c.lockReadQueryContext(c.proc.GetTopContext(), c.resourceAttemptOwnerEligible))
 	contextBase.SaveToQueryContext(defines.EngineKey{}, c.e)
 	queryContext := contextBase.WithCounterSetToQueryContext(c.counterSet)
 
 	// build pipeline context.
-	currentContext := c.proc.BuildPipelineContext(queryContext)
+	currentContext := c.proc.BuildPipelineContext(fileservice.WithReadStartup(queryContext, startup))
 	for _, pipeline := range c.scopes {
 		if pipeline.Proc == nil {
 			continue
@@ -1336,7 +1348,7 @@ func (c *Compile) initPipelineContextToRetryQuery(ownerEligible bool) {
 	queryContext := contextBase.WithCounterSetToQueryContext(c.counterSet)
 
 	// build pipeline context.
-	currentContext := c.proc.BuildPipelineContext(queryContext)
+	currentContext := c.proc.BuildPipelineContext(fileservice.WithReadStartup(queryContext, c.localReadStartup()))
 	for _, pipeline := range c.scopes {
 		if pipeline.Proc == nil {
 			continue
@@ -1355,6 +1367,12 @@ func (c *Compile) initPipelineContextToRetryQuery(ownerEligible bool) {
 // the input parameter is the whole tree's parent context.
 func (s *Scope) buildContextFromParentCtx(parentCtx context.Context) {
 	receiverCtx := s.Proc.BuildPipelineContext(parentCtx)
+
+	// Lazy branches may never start. Their registrations must not pin
+	// the enclosing generation's startup window.
+	if s.LazyPreScopes {
+		receiverCtx = fileservice.WithReadStartup(receiverCtx, nil)
+	}
 
 	// build context for receiver.
 	for _, prePipeline := range s.PreScopes {

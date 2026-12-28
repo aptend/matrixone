@@ -42,6 +42,7 @@ type ObjectPrefetch struct {
 	Scan     *PrefetchScan
 	// indexObject publishes the download of the whole object into the index-file cache.
 	indexObject bool
+	startup     *ReadStartup
 }
 
 // PrefetchRange is a range of an object.
@@ -420,7 +421,8 @@ func (d *DiskCache) startFillLocked(p *cacheFill) {
 	p.closing, _ = f.openLocked()
 	p.running = true
 	p.policy = rangeFillPolicy
-	p.setContext(withRequestOrder(withPromotion(context.Background(), p.promoted), requestOrder{share: p.req.share(), due: p.req.Due}))
+	ctx := WithReadStartup(context.Background(), p.req.startup)
+	p.setContext(withRequestOrder(withPromotion(ctx, p.promoted), requestOrder{share: p.req.share(), due: p.req.Due}))
 	if !p.whole {
 		p.counted = true
 		f.reads.Add(1)
@@ -587,6 +589,8 @@ func (s *S3FS) PrefetchObject(ctx context.Context, req ObjectPrefetch) error {
 		}
 		req.indexObject = true
 	}
+	// Keep the admission budget, not the originating query or its cancellation.
+	req.startup = s.server.readStartup(ctx)
 	have := s.haveObject(req)
 	var src objectSource
 	if !have {

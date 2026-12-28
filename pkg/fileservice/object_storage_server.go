@@ -23,12 +23,14 @@ import (
 	"iter"
 	"math"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/system"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -159,7 +161,8 @@ var memoryAvailable = system.MemoryAvailableIncludingCache
 // fills. A running request is never stopped. Memory is taken only when it fits at once: a foreground take within
 // the budget, a background one also within half of it.
 type objectStorageServer struct {
-	raw ObjectStorage
+	raw    ObjectStorage
+	shared bool
 
 	rangeRecovery   rangeRecoveryConfig
 	rangeRecoveries chan struct{}
@@ -241,8 +244,9 @@ func newObjectStorageServer(raw ObjectStorage, capacity int) *objectStorageServe
 	return g
 }
 
-// setName labels the memory gauges of g with the name of its file service.
+// setName identifies the service and labels its memory gauges before use.
 func (g *objectStorageServer) setName(name string) {
+	g.shared = strings.EqualFold(name, defines.SharedFileServiceName)
 	g.memory[foregroundRequest] = metric.FSObjectStorageMemoryGauge.WithLabelValues(name, "foreground")
 	g.memory[backgroundRequest] = metric.FSObjectStorageMemoryGauge.WithLabelValues(name, "background")
 }
@@ -534,8 +538,10 @@ func (g *objectStorageServer) memoryInUse() [2]int64 {
 // requestRoom is the room of a request: held while the request runs and while a retry of
 // it does not wait.
 type requestRoom struct {
-	g     *objectStorageServer
-	class requestClass
+	g       *objectStorageServer
+	class   requestClass
+	startup *ReadStartup
+	slot    chan struct{}
 	// perPage, for a listing, has each page request take the room and free it when it
 	// returns.
 	perPage bool
@@ -574,21 +580,33 @@ func (r *requestRoom) resume(ctx context.Context) error {
 		return nil
 	}
 	r.mu.Lock()
-	held, unroomed := r.held, r.unroomed
+	held, unroomed, class := r.held, r.unroomed, r.class
 	r.mu.Unlock()
 	if held || unroomed {
 		return nil
 	}
-	c, err := r.g.wait(ctx, r.class)
+	// Do not hold a shared server slot while waiting for this query.
+	slot, err := r.startup.acquire(ctx, r.g.closedCh)
 	if err != nil {
+		return err
+	}
+	c, err := r.g.wait(ctx, class)
+	if err != nil {
+		if slot != nil {
+			<-slot
+		}
 		return err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.held {
-		r.g.done(r.class)
+		r.g.done(c)
+		if slot != nil {
+			<-slot
+		}
+		return nil
 	}
-	r.class, r.held = c, true
+	r.class, r.held, r.slot = c, true, slot
 	return nil
 }
 
@@ -602,17 +620,28 @@ func (r *requestRoom) end() {
 	if r.held {
 		r.held = false
 		r.g.done(r.class)
+		if r.slot != nil {
+			<-r.slot
+			r.slot = nil
+		}
 	}
+}
+
+func (g *objectStorageServer) readStartup(ctx context.Context) *ReadStartup {
+	if !g.shared || g.capacity <= minRequestRoom {
+		return nil
+	}
+	return ReadStartupFromContext(ctx)
 }
 
 // acquire waits for room for a request under ctx, in the class and order of ctx, and
 // returns it held, for doHeld.
 func (g *objectStorageServer) acquire(ctx context.Context) (*requestRoom, error) {
-	c, err := g.wait(ctx, requestClassOf(ctx))
-	if err != nil {
+	r := &requestRoom{g: g, class: requestClassOf(ctx), startup: g.readStartup(ctx)}
+	if err := r.resume(ctx); err != nil {
 		return nil, err
 	}
-	return &requestRoom{g: g, class: c, held: true}, nil
+	return r, nil
 }
 
 // pauseRequest frees the room of the request ctx runs under, for a retry to wait, and
@@ -713,6 +742,9 @@ type result struct {
 // the room.
 func (g *objectStorageServer) Do(ctx context.Context, req request) (result, error) {
 	r := &requestRoom{g: g, class: requestClassOf(ctx)}
+	if req.op() == opRead {
+		r.startup = g.readStartup(ctx)
+	}
 	if q, ok := req.(listRequest); ok {
 		r = q.l.room
 	}

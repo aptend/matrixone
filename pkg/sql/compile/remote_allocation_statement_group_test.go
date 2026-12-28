@@ -27,9 +27,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/stretchr/testify/require"
@@ -226,6 +229,28 @@ func TestLazyRemoteCandidatesUseIndependentExactGenerations(t *testing.T) {
 	require.NotEqual(t, postID, postRemote.lazyRemoteExecutionID, "reuse must allocate a new physical generation")
 }
 
+func TestPipelineReadStartupGeneration(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	c := &Compile{proc: proc, addr: "cn-a:6001", counterSet: new(perfcounter.CounterSet)}
+	c.InitPipelineContextToExecuteQuery()
+	require.Nil(t, fileservice.ReadStartupFromContext(proc.Ctx))
+
+	child := func() *Scope { return &Scope{Proc: proc.NewNoContextChildProc(0)} }
+	eager, lazy, branch := child(), child(), child()
+	eager.Magic, eager.NodeInfo.Addr = Remote, "cn-b:6001"
+	lazy.LazyPreScopes, lazy.PreScopes = true, []*Scope{branch}
+	c = &Compile{proc: proc, addr: "cn-a:6001", counterSet: new(perfcounter.CounterSet), scopes: []*Scope{eager, lazy}}
+	c.InitPipelineContextToExecuteQuery()
+	budget := fileservice.ReadStartupFromContext(proc.Ctx)
+	require.NotNil(t, budget)
+	require.Same(t, budget, fileservice.ReadStartupFromContext(eager.Proc.Ctx))
+	require.Nil(t, fileservice.ReadStartupFromContext(branch.Proc.Ctx))
+	c.initPipelineContextToRetryQuery(false)
+	retry := fileservice.ReadStartupFromContext(eager.Proc.Ctx)
+	require.NotNil(t, retry)
+	require.NotSame(t, budget, retry)
+}
+
 func TestRemoteExecutionIDSeparatesRetryMessageBoards(t *testing.T) {
 	statementID := newRemoteExecutionID()
 	firstAttempt := newRemoteExecutionID()
@@ -306,6 +331,8 @@ func TestRemoteAllocationStatementGroupDefersSharedBoardTerminal(t *testing.T) {
 
 	second, err := acquireRemoteAllocationStatementTestParticipant(t, board, 2, nil)
 	require.NoError(t, err)
+	require.NotNil(t, first.group.readStartup)
+	require.Same(t, first.group.readStartup, second.group.readStartup)
 	// The second fragment has no allocation owner. It still participates in
 	// the statement boundary and, as the last fragment, drains the producer's
 	// queued ownership before completing that producer's account.

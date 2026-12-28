@@ -1269,7 +1269,7 @@ func (s *Scope) ParallelRun(c *Compile) (err error) {
 	}
 
 	s.ScopeAnalyzer.Stop()
-	setContextForParallelScope(parallelScope, s.Proc.Ctx, s.Proc.Cancel)
+	c.setContextForParallelScope(parallelScope, s.Proc.Ctx, s.Proc.Cancel)
 	err = parallelScope.MergeRun(c)
 	return err
 }

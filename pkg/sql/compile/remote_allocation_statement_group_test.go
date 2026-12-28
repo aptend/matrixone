@@ -238,17 +238,27 @@ func TestPipelineReadStartupGeneration(t *testing.T) {
 	child := func() *Scope { return &Scope{Proc: proc.NewNoContextChildProc(0)} }
 	eager, lazy, branch := child(), child(), child()
 	eager.Magic, eager.NodeInfo.Addr = Remote, "cn-b:6001"
+	remoteChild := child()
+	eager.PreScopes = []*Scope{remoteChild}
 	lazy.LazyPreScopes, lazy.PreScopes = true, []*Scope{branch}
 	c = &Compile{proc: proc, addr: "cn-a:6001", counterSet: new(perfcounter.CounterSet), scopes: []*Scope{eager, lazy}}
 	c.InitPipelineContextToExecuteQuery()
 	budget := fileservice.ReadStartupFromContext(proc.Ctx)
 	require.NotNil(t, budget)
 	require.Same(t, budget, fileservice.ReadStartupFromContext(eager.Proc.Ctx))
+	require.Nil(t, fileservice.ReadStartupFromContext(remoteChild.Proc.Ctx),
+		"a remote subtree must not keep the caller's read allowance active")
 	require.Nil(t, fileservice.ReadStartupFromContext(branch.Proc.Ctx))
 	c.initPipelineContextToRetryQuery(false)
 	retry := fileservice.ReadStartupFromContext(eager.Proc.Ctx)
 	require.NotNil(t, retry)
 	require.NotSame(t, budget, retry)
+	require.Nil(t, fileservice.ReadStartupFromContext(remoteChild.Proc.Ctx))
+	// The receiving CN executes this tree itself. Its own budget applies.
+	c.addr = eager.NodeInfo.Addr
+	peer := new(fileservice.ReadStartup)
+	c.initPipelineContextToExecuteQuery(peer)
+	require.Same(t, peer, fileservice.ReadStartupFromContext(remoteChild.Proc.Ctx))
 }
 
 func TestRemoteExecutionIDSeparatesRetryMessageBoards(t *testing.T) {
